@@ -15,6 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp", "tiff", "ico"] }
+libloading = "0.9"
 raw-window-handle = "0.6"
 winit = "0.30.13"
 

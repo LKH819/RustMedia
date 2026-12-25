@@ -1,0 +1,370 @@
+//! Video, played by mpv.
+//!
+//! mpv is controlled from one thread of its own. The window's thread only sends it messages and reads the latest
+//! [`PlayerState`], because a blocking call there could stop the window, or deadlock while mpv waits for a frame to be
+//! drawn.
+
+mod ffi;
+
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+
+use ffi::{Event, Format, Mpv, Value};
+
+/// mpv's file name on this system.
+const LIBRARY: &str = if cfg!(windows) { "libmpv-2.dll" } else { "libmpv.2.dylib" };
+
+/// Something for mpv to do.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Command {
+    /// Plays a file from its start.
+    Open(PathBuf),
+    /// Closes the file.
+    Stop,
+    /// Pauses or plays. At the end it plays from the start again.
+    TogglePlay,
+    /// Jumps to a time. Not `exact` lands on the nearest key frame, which is much quicker.
+    SeekTo { seconds: f64, exact: bool },
+    /// Jumps by a number of seconds, backwards when negative.
+    SeekBy(f64),
+    /// 0 to 100.
+    SetVolume(f64),
+    SetMute(bool),
+    /// 1.0 is normal.
+    SetSpeed(f64),
+    /// Plays the audio track with this [`Track::id`].
+    SelectAudio(i64),
+    /// Shows the subtitle track with this [`Track::id`], or none.
+    SelectSubtitle(Option<i64>),
+}
+
+/// An audio or subtitle track.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Track {
+    pub id: i64,
+    pub title: String,
+    pub selected: bool,
+}
+
+/// What is playing, as last reported.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlayerState {
+    pub playing: bool,
+    /// The last frame is shown and nothing follows.
+    pub ended: bool,
+    /// Seconds.
+    pub position: f64,
+    /// Seconds. 0 while it is not known.
+    pub duration: f64,
+    /// 0 to 100.
+    pub volume: f64,
+    pub muted: bool,
+    pub speed: f64,
+    /// The picture's size as it is shown, turned and with its proportions right.
+    pub size: Option<(u32, u32)>,
+    pub audio: Vec<Track>,
+    pub subtitles: Vec<Track>,
+    /// How the graphics card decodes the video. `None` when the processor does it.
+    pub hardware_decoder: Option<String>,
+    /// Why the file, or mpv itself, could not be opened.
+    pub error: Option<String>,
+}
+
+impl Default for PlayerState {
+    fn default() -> PlayerState {
+        PlayerState {
+            playing: false,
+            ended: false,
+            position: 0.0,
+            duration: 0.0,
+            volume: 100.0,
+            muted: false,
+            speed: 1.0,
+            size: None,
+            audio: Vec::new(),
+            subtitles: Vec::new(),
+            hardware_decoder: None,
+            error: None,
+        }
+    }
+}
+
+/// A message to mpv's thread.
+enum Message {
+    Command(Command),
+    Quit,
+}
+
+/// What the window's thread and mpv's thread share.
+struct Shared {
+    state: Mutex<PlayerState>,
+    /// Set once mpv runs.
+    mpv: OnceLock<Mpv>,
+    /// Tells the window's thread that something changed.
+    wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl Shared {
+    fn state(&self) -> MutexGuard<'_, PlayerState> {
+        // (a panic elsewhere leaves a state that is still whole: every change is a plain assignment)
+        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// mpv, loaded and running on its own thread.
+pub struct Player {
+    shared: Arc<Shared>,
+    messages: Sender<Message>,
+}
+
+impl Player {
+    /// Starts loading mpv and returns at once. `wake` is called, from any thread, when there is something new to show. If
+    /// mpv cannot be loaded, [`PlayerState::error`] says why.
+    pub fn load(wake: Arc<dyn Fn() + Send + Sync>) -> Player {
+        Player::start(wake, &[("vo", "libmpv")])
+    }
+
+    /// A player without sound for the tests, and without a picture when `headless`.
+    #[doc(hidden)]
+    pub fn load_for_tests(headless: bool, wake: Arc<dyn Fn() + Send + Sync>) -> Player {
+        Player::start(wake, if headless { &[("vo", "null"), ("ao", "null")] } else { &[("vo", "libmpv"), ("ao", "null")] })
+    }
+
+    fn start(wake: Arc<dyn Fn() + Send + Sync>, output: &'static [(&'static str, &'static str)]) -> Player {
+        let shared = Arc::new(Shared { state: Mutex::default(), mpv: OnceLock::new(), wake });
+        let (messages, inbox) = channel();
+        let theirs = shared.clone();
+        std::thread::spawn(move || {
+            if let Err(message) = control(&theirs, &inbox, output) {
+                theirs.state().error = Some(message);
+                (theirs.wake)();
+            }
+        });
+        Player { shared, messages }
+    }
+
+    /// Passes a command on. Never waits. Commands sent while mpv is loading are done once it runs.
+    pub fn send(&self, command: Command) {
+        self.post(Message::Command(command));
+    }
+
+    fn post(&self, message: Message) {
+        // (it fails when mpv could not be loaded, which the state says)
+        let _ = self.messages.send(message);
+        if let Some(mpv) = self.shared.mpv.get() {
+            mpv.wake();
+        }
+    }
+
+    /// What is playing now.
+    pub fn state(&self) -> PlayerState {
+        self.shared.state().clone()
+    }
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        self.post(Message::Quit);
+    }
+}
+
+/// Finds mpv: where `RUSTMEDIA_MPV` says, beside the program, or, while developing, where scripts/fetch-mpv.ps1 puts it.
+/// Only full paths are tried, so a library of the same name elsewhere is never picked up.
+fn library() -> Result<PathBuf, String> {
+    if let Some(path) = std::env::var_os("RUSTMEDIA_MPV") {
+        let path = std::path::absolute(path).map_err(|e| e.to_string())?;
+        return if path.is_file() { Ok(path) } else { Err(format!("the video engine is missing: {}", path.display())) };
+    }
+    let beside = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join(LIBRARY)));
+    let vendored = cfg!(debug_assertions).then(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("vendor/mpv/windows-x64").join(LIBRARY));
+    let found = beside.into_iter().chain(vendored).find(|path| path.is_file());
+    found.ok_or_else(|| format!("the video engine is missing: {LIBRARY} should be beside the program"))
+}
+
+/// The properties that make up [`PlayerState`]. A property's place here is its id in events.
+const OBSERVED: [(&str, Format); 11] = [
+    ("pause", Format::Flag),
+    ("eof-reached", Format::Flag),
+    ("time-pos", Format::Double),
+    ("duration", Format::Double),
+    ("volume", Format::Double),
+    ("mute", Format::Flag),
+    ("speed", Format::Double),
+    ("dwidth", Format::Double),
+    ("dheight", Format::Double),
+    ("track-list", Format::Node),
+    ("hwdec-current", Format::Text),
+];
+
+/// Loads mpv and runs it until the player is dropped.
+fn control(shared: &Shared, inbox: &Receiver<Message>, output: &[(&str, &str)]) -> Result<(), String> {
+    let mpv = Mpv::load(&library()?)?;
+    let options = [
+        // nothing of the user's own mpv, no scripts, no keys and no output of its own
+        ("config", "no"),
+        ("load-scripts", "no"),
+        ("osc", "no"),
+        ("terminal", "no"),
+        ("input-default-bindings", "no"),
+        ("input-vo-keyboard", "no"),
+        // no network: no yt-dlp, and a file cannot name others to open
+        ("ytdl", "no"),
+        ("access-references", "no"),
+        ("autocreate-playlist", "no"),
+        ("idle", "yes"),
+        // the last frame stays at the end
+        ("keep-open", "yes"),
+        // subtitles beside the video, when their name starts with the video's
+        ("sub-auto", "fuzzy"),
+        ("hwdec", "auto"),
+    ];
+    for (name, value) in options.iter().chain(output) {
+        mpv.option(name, value)?;
+    }
+    mpv.initialize()?;
+    for (id, (name, format)) in OBSERVED.iter().enumerate() {
+        mpv.observe(id as u64, name, *format)?;
+    }
+    let _ = shared.mpv.set(mpv);
+    let mut file = File::default();
+    'run: loop {
+        // (first the messages: one may have come before `shared.mpv` was set, with nobody to wake)
+        for message in inbox.try_iter() {
+            match message {
+                Message::Command(command) => {
+                    if let Err(reason) = run(&mpv, shared, &mut file, command) {
+                        shared.state().error = Some(reason);
+                    }
+                    (shared.wake)();
+                }
+                Message::Quit => break 'run,
+            }
+        }
+        match mpv.wait() {
+            // (nothing here asks mpv to quit. If it does, it is left as it is: the player may still wake it)
+            Event::Shutdown => return Err("the video engine stopped".into()),
+            Event::FileLoaded => file.loaded = true,
+            // (a file that was replaced before it failed says nothing about the one that replaced it)
+            Event::Failed { entry, reason } if Some(entry) == file.entry => shared.state().error = Some(reason),
+            Event::Property { id, value } => file.take(id, value),
+            Event::None | Event::Other | Event::Failed { .. } => continue,
+        }
+        file.report(&mut shared.state());
+        (shared.wake)();
+    }
+    // SAFETY: `Quit` is sent by the player's drop, after its last use of mpv.
+    unsafe { mpv.destroy() };
+    Ok(())
+}
+
+/// The file mpv has open, as its events describe it.
+#[derive(Default)]
+struct File {
+    /// mpv's number for it, to tell its events from an earlier file's.
+    entry: Option<i64>,
+    loaded: bool,
+    paused: bool,
+    ended: bool,
+    position: f64,
+    duration: f64,
+    size: (f64, f64),
+    tracks: Value,
+    hardware_decoder: Option<String>,
+    volume: f64,
+    muted: bool,
+    speed: f64,
+}
+
+impl Default for Value {
+    fn default() -> Value {
+        Value::None
+    }
+}
+
+impl File {
+    /// Takes in a change of the property at `id` in [`OBSERVED`].
+    fn take(&mut self, id: u64, value: Value) {
+        let number = if let Value::Double(number) = value { number } else { 0.0 };
+        match OBSERVED[id as usize].0 {
+            "pause" => self.paused = value.is_set(),
+            "eof-reached" => self.ended = value.is_set(),
+            "time-pos" => self.position = number,
+            "duration" => self.duration = number,
+            "volume" => self.volume = number,
+            "mute" => self.muted = value.is_set(),
+            "speed" => self.speed = number,
+            "dwidth" => self.size.0 = number,
+            "dheight" => self.size.1 = number,
+            "track-list" => self.tracks = value,
+            "hwdec-current" => self.hardware_decoder = value.text().filter(|name| *name != "no").map(str::to_owned),
+            _ => {}
+        }
+    }
+
+    /// Writes what is known to the shared state. The error stays: only opening a file clears it.
+    fn report(&self, state: &mut PlayerState) {
+        state.playing = self.loaded && !self.paused && !self.ended;
+        state.ended = self.loaded && self.ended;
+        (state.position, state.duration) = (self.position, self.duration);
+        (state.volume, state.muted, state.speed) = (self.volume, self.muted, self.speed);
+        state.size = (self.size.0 >= 1.0 && self.size.1 >= 1.0).then_some((self.size.0 as u32, self.size.1 as u32));
+        state.audio = self.tracks("audio");
+        state.subtitles = self.tracks("sub");
+        state.hardware_decoder.clone_from(&self.hardware_decoder);
+    }
+
+    /// The tracks of one type.
+    fn tracks(&self, kind: &str) -> Vec<Track> {
+        let Value::List(tracks) = &self.tracks else { return Vec::new() };
+        let of_kind = tracks.iter().filter(|track| track.get("type").and_then(Value::text) == Some(kind));
+        let track = |track: &Value| {
+            let id = track.get("id")?.int()?;
+            let named = ["title", "lang"].iter().find_map(|key| track.get(key)?.text());
+            let title = named.map_or_else(|| format!("Track {id}"), str::to_owned);
+            Some(Track { id, title, selected: track.get("selected").is_some_and(Value::is_set) })
+        };
+        of_kind.filter_map(track).collect()
+    }
+}
+
+/// Does one command.
+fn run(mpv: &Mpv, shared: &Shared, file: &mut File, command: Command) -> Result<(), String> {
+    let set = |name: &str, value: &str| mpv.command(&["set", name, value]).map(drop);
+    match command {
+        Command::Open(path) => {
+            // Everything about the file before is forgotten. The settings belong to the player and stay.
+            *file = File { volume: file.volume, muted: file.muted, speed: file.speed, ..File::default() };
+            shared.state().error = None;
+            file.report(&mut shared.state());
+            // (a full path: a relative name could read as an option or an address)
+            let path = std::path::absolute(&path).map_err(|e| e.to_string())?;
+            let path = path.to_str().ok_or("the file's name is not valid text")?;
+            set("pause", "no")?;
+            let opened = mpv.command(&["loadfile", path, "replace"])?;
+            file.entry = opened.get("playlist_entry_id").and_then(Value::int);
+            Ok(())
+        }
+        Command::Stop => mpv.command(&["stop"]).map(drop),
+        Command::TogglePlay if file.ended => {
+            mpv.command(&["seek", "0", "absolute+exact"])?;
+            set("pause", "no")
+        }
+        Command::TogglePlay => mpv.command(&["cycle", "pause"]).map(drop),
+        // (a seek fails when nothing is open: there is nothing to say about it)
+        Command::SeekTo { seconds, exact } => {
+            let how = if exact { "absolute+exact" } else { "absolute+keyframes" };
+            let _ = mpv.command(&["seek", &seconds.to_string(), how]);
+            Ok(())
+        }
+        Command::SeekBy(seconds) => {
+            let _ = mpv.command(&["seek", &seconds.to_string(), "relative+exact"]);
+            Ok(())
+        }
+        Command::SetVolume(volume) => set("volume", &volume.clamp(0.0, 100.0).to_string()),
+        Command::SetMute(muted) => set("mute", if muted { "yes" } else { "no" }),
+        Command::SetSpeed(speed) => set("speed", &speed.to_string()),
+        Command::SelectAudio(id) => set("aid", &id.to_string()),
+        Command::SelectSubtitle(id) => set("sid", &id.map_or("no".into(), |id| id.to_string())),
+    }
+}

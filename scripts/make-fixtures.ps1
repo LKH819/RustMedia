@@ -11,6 +11,9 @@ $h264 = @('-c:v', 'libx264', '-preset', 'veryslow', '-crf', '34', '-pix_fmt', 'y
 Invoke-Ffmpeg -f lavfi -i $picture -f lavfi -i 'sine=440:duration=2' @h264 '-c:a' aac '-b:a' 32k "$out\clip.mp4"
 Invoke-Ffmpeg -f lavfi -i $picture -an '-c:v' libvpx-vp9 -crf 50 '-b:v' 0 "$out\silent.webm"
 
+# The same pictures with a note to turn them, as a phone held upright writes.
+Invoke-Ffmpeg -display_rotation 90 -i "$out\clip.mp4" -c copy "$out\turned.mp4"
+
 $srt = Join-Path ([IO.Path]::GetTempPath()) 'rustmedia-fixture.srt'
 [IO.File]::WriteAllText($srt, "1`n00:00:00,200 --> 00:00:01,800`nHello`n")
 Invoke-Ffmpeg -f lavfi -i $picture -f lavfi -i 'sine=440:duration=2' -f lavfi -i 'sine=880:duration=2' -i $srt `
