@@ -346,8 +346,11 @@ impl Session {
             }
             Action::Zoom { .. } | Action::Fit | Action::ActualSize | Action::ToggleFit { .. } | Action::Rotate(_) => self.change_view(action, now),
             Action::ToggleFullscreen | Action::Back | Action::Minimize | Action::ToggleMaximize | Action::Close => return false,
-            Action::ToggleSettings | Action::ChangeSettings(_) => return false,
-            _ => self.control_player(action, now),
+            Action::ToggleSettings | Action::ChangeSettings(_) | Action::ChooseDefaultApps => return false,
+            // (each is named, so that a new one cannot end up here unnoticed)
+            Action::TogglePlay | Action::SeekBy(_) | Action::SeekTo { .. } | Action::VolumeBy(_) | Action::SetVolume(_) => self.control_player(action, now),
+            Action::ToggleMute | Action::Slower | Action::Faster | Action::NextAudio | Action::NextSubtitle => self.control_player(action, now),
+            Action::SelectAudio(_) | Action::SelectSubtitle(_) => self.control_player(action, now),
         }
         true
     }

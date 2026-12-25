@@ -21,6 +21,8 @@ Copy-Item (Join-Path $root 'target\release\rustmedia.exe'), (Join-Path $root 've
 
 # RustMediaPlayer is also in src\platform\windows\install.rs. It names the folder, so it can never change.
 $dist = Join-Path $root 'dist'
+# Velopack does not make a version again that is there. Only what it made itself is removed.
+if (Test-Path $dist) { Get-ChildItem $dist -File | Where-Object { $_.Name -match '^(RustMediaPlayer-.+|RELEASES|(assets|releases)\.win\.json)$' } | Remove-Item }
 & $vpk pack --packId RustMediaPlayer --packVersion $version --packDir $files --mainExe rustmedia.exe --packTitle RustMedia `
     --packAuthors LKH819 --icon (Join-Path $root 'assets\rustmedia.ico') --shortcuts StartMenuRoot --runtime win-x64 --outputDir $dist
 if ($LASTEXITCODE -ne 0) { throw 'packing failed' }
