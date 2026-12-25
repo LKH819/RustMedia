@@ -42,6 +42,8 @@ pub enum Action {
     /// Opens or closes the settings panel.
     ToggleSettings,
     ChangeSettings(Settings),
+    /// Opens the system's own page for it: a program may not make itself the default.
+    ChooseDefaultApps,
 }
 
 /// One press of Shift + Left or Right, or one jump with the mouse, in seconds.

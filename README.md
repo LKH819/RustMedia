@@ -9,7 +9,19 @@ rest of the folder, and gets out of the way: the title bar and controls show whe
   subtitle files beside the video, speeds from 0.25 to 4.
 - **Folders:** in the same order as Windows Explorer sorts names, kept up to date while files come and go.
 
-There is no installer yet, a second file opens a second window, and it does not run on a Mac yet. Those come next.
+A second file opens a second window, it does not update itself, and it does not run on a Mac yet. Those come next.
+
+## Install
+
+There is no download yet: `scripts\package.ps1` makes the installer, see [Build](#build).
+
+`RustMediaPlayer-win-Setup.exe` installs it for you only, without questions and without administrator rights, into
+`%LOCALAPPDATA%\RustMediaPlayer`, or elsewhere with `--installto <folder>`. It adds a Start menu entry, and RustMedia to "Open
+with" for the files it opens. To open them with a double-click, press **Choose default apps** in RustMedia's empty window or in its
+settings: only you can choose that, on Windows' own page. A newer installer replaces the program, and keeps your settings and
+defaults. Windows' list of installed apps removes everything again.
+
+The installer is not signed, so Windows warns about it when it was downloaded.
 
 ## Use
 
@@ -79,13 +91,19 @@ powershell -ExecutionPolicy Bypass -File scripts\build.ps1
 This downloads the pinned mpv library (checked by its hash), builds the program, and puts both in `target\release`. The program
 only needs `rustmedia.exe` and `libmpv-2.dll` side by side; without the second one, images still work.
 
+`scripts\package.ps1` does the same and then makes the installer, and a zip that runs without installing, in `dist`. It also needs
+the [.NET SDK](https://dotnet.microsoft.com/download), for the tool of [Velopack](https://velopack.io), which it downloads.
+`scripts\make-icon.ps1` draws the icon.
+
 `cargo test` runs the tests. `rustmedia.exe --timings <file>` prints how long each step of opening took.
 
 ## What it reads and writes
 
-It never changes your files, uses no network, and reports nothing to anyone. It writes two things:
-your settings, in `%APPDATA%\RustMedia\settings.toml`, once you change one, and mpv's translated graphics code, about 60 KB in
+It never changes your files, uses no network, and reports nothing to anyone. It writes two things: your settings, in `%APPDATA%\RustMedia\settings.toml`, once you change one, and mpv's translated graphics code, about 60 KB in
 `%LOCALAPPDATA%\RustMedia\shaders`, so that later starts are faster. Both can be deleted at any time.
+
+The installer also enters its file types into your own part of the registry, under `Software\Classes` and `Software\RustMedia`.
+Uninstalling removes them, your settings and mpv's code.
 
 ## mpv
 
@@ -93,4 +111,5 @@ Videos are played by libmpv, under the
 [GNU Lesser General Public License 2.1 or later](https://github.com/mpv-player/mpv/blob/master/LICENSE.LGPL). It is a separate,
 unchanged library that can be replaced by another build. The version used is commit
 [`af4a2cd749`](https://github.com/mpv-player/mpv/commit/af4a2cd749), built by
-[zhongfly/mpv-winbuild](https://github.com/zhongfly/mpv-winbuild) without GPL parts.
+[zhongfly/mpv-winbuild](https://github.com/zhongfly/mpv-winbuild) without GPL parts. It contains FFmpeg under version 3 of that
+license. The folder `licences` has the texts, and an installed copy those of every library in the program.

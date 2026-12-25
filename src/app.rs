@@ -312,8 +312,10 @@ impl App {
             .with_inner_size(PhysicalSize::new(PLAIN_SIZE.0, PLAIN_SIZE.1));
         #[cfg(windows)]
         {
-            use winit::platform::windows::WindowAttributesExtWindows;
-            attributes = attributes.with_undecorated_shadow(true);
+            use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
+            // (the icon that the program has in Explorer, see build.rs)
+            let icon = winit::window::Icon::from_resource(1, None).ok();
+            attributes = attributes.with_undecorated_shadow(true).with_window_icon(icon);
         }
         let window = event_loop.create_window(attributes).map_err(|e| e.to_string())?;
         mark("window");
@@ -541,6 +543,7 @@ impl App {
             // (while the next file opens, the name is that file's already)
             error: if let (Shown::Error(reason), None) = (session.shown(), session.opening_since()) { Some(reason) } else { None },
             settings: self.settings_open.then(|| (self.settings.get(), self.settings.error())),
+            installed: crate::platform::is_installed(),
             fullscreen,
             opacity: self.opacity,
         };
@@ -588,6 +591,7 @@ impl App {
                 self.settings.reload();
                 window.request_redraw();
             }
+            Action::ChooseDefaultApps => crate::platform::choose_default_apps(),
             Action::ChangeSettings(settings) => {
                 self.settings.set(settings);
                 window.request_redraw();

@@ -23,6 +23,14 @@ const VIDEOS: &[&str] = &[
     "mpv", "vob", "ogv", "ogm", "3gp", "3g2", "divx", "rm", "rmvb", "mxf", "dv", "wtv",
 ];
 
+/// Every extension that is always of this kind, in small letters.
+pub fn extensions(kind: MediaKind) -> &'static [&'static str] {
+    match kind {
+        MediaKind::Image => IMAGES,
+        MediaKind::Video => VIDEOS,
+    }
+}
+
 /// The kind of `path`, or `None` for a file this program does not open. Reads the file only when it is a `.ts`.
 pub fn kind_of(path: &Path) -> Option<MediaKind> {
     let extension = path.extension()?.to_str()?.to_ascii_lowercase();

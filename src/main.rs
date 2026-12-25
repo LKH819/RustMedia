@@ -28,6 +28,10 @@ fn options(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Options, St
 }
 
 fn main() {
+    if let Some(code) = rustmedia::platform::installer_step() {
+        rustmedia::platform::end_process(code);
+    }
+    rustmedia::platform::join_taskbar_button();
     let result = options(std::env::args_os().skip(1)).and_then(|options| {
         if options.timings {
             rustmedia::platform::attach_console();

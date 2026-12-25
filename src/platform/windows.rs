@@ -1,5 +1,7 @@
 //! Windows' side of [`crate::platform`].
 
+mod install;
+
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -24,6 +26,8 @@ use windows::core::{HSTRING, Interface, w};
 
 use crate::image::Picture;
 use crate::image::decode::{self, Fixes};
+
+pub use self::install::{choose_default_apps, installer_step, is_installed, join_taskbar_button};
 
 /// Keeps the screen on and the computer awake, or no longer. Lasts while the calling thread lives.
 pub fn keep_display_awake(on: bool) {

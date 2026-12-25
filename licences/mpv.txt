@@ -1,0 +1,17 @@
+mpv, in libmpv-2.dll
+
+RustMedia plays videos with libmpv. It is a separate file that RustMedia loads when it needs it: it was not changed, and you may
+replace it with another build of the same name.
+
+  mpv        https://github.com/mpv-player/mpv, commit af4a2cd749
+  Built by   https://github.com/zhongfly/mpv-winbuild, release 2026-12-24-af4a2cd749, "lgpl" version,
+             with the scripts of https://github.com/shinchiro/mpv-winbuild-cmake
+
+mpv is under the GNU Lesser General Public License, version 2.1 or later (LGPL-2.1.txt), as it was built without its GPL parts.
+It contains FFmpeg (https://ffmpeg.org) under version 3 of that license (LGPL-3.0.txt, which refers to GPL-3.0.txt), so the file as
+a whole is under version 3. mpv-copyright.txt is what mpv itself says about its licences.
+
+It also contains other free libraries, each under its own licence. The build scripts above name them all and where their source
+is. Among them are libass, dav1d, libplacebo, FreeType, HarfBuzz, FriBidi, LuaJIT, MuJS, libjxl, libvpx, libaom, SVT-AV1, uavs3d,
+libwebp, libbluray, libarchive, shaderc, SPIRV-Cross, Little CMS, zimg, Opus, LAME, libopenmpt, libmysofa, uchardet, SDL, OpenAL
+Soft, fontconfig, libxml2, libsixel, subrandr, curl, libssh, GMP and OpenSSL.
