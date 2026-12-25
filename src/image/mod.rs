@@ -3,8 +3,10 @@
 use std::time::Duration;
 
 pub mod decode;
+pub mod loader;
 
 pub use decode::{decode, dimensions};
+pub use loader::{DecodeFn, Loaded, Loader};
 
 /// One picture of an animation, or the only one of a still image.
 #[derive(Clone, Debug)]

@@ -9,6 +9,10 @@ use windows::Win32::Foundation::{
     WINCODEC_ERR_COMPONENTNOTFOUND, WINCODEC_ERR_UNKNOWNIMAGEFORMAT,
 };
 use windows::Win32::Graphics::Imaging::*;
+use windows::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN, GetFileAttributesW,
+    INVALID_FILE_ATTRIBUTES,
+};
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
 use windows::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
@@ -165,4 +169,30 @@ pub fn decode_with_system(path: &Path, fit: Option<(u32, u32)>) -> Result<Pictur
 pub fn dimensions_with_system(path: &Path) -> Option<(u32, u32)> {
     let image = SystemImage::open(path).ok()?;
     Some(decode::turned(image.size, image.orientation))
+}
+
+/// Whether a file's content is on this computer. False for one that OneDrive and the like would download first.
+pub fn is_local(path: &Path) -> bool {
+    // SAFETY: the name lives through the call.
+    let attributes = unsafe { GetFileAttributesW(&HSTRING::from(path)) };
+    let away = FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_OFFLINE;
+    attributes != INVALID_FILE_ATTRIBUTES && attributes & away.0 == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_that_is_elsewhere_is_not_local() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("photo.jpg");
+        std::fs::write(&path, "x").unwrap();
+        assert!(is_local(&path));
+        // (the one of the three marks that a program may set)
+        // SAFETY: the name lives through the call.
+        unsafe { windows::Win32::Storage::FileSystem::SetFileAttributesW(&HSTRING::from(&*path), FILE_ATTRIBUTE_OFFLINE).unwrap() };
+        assert!(!is_local(&path));
+        assert!(!is_local(&dir.path().join("missing")));
+    }
 }
