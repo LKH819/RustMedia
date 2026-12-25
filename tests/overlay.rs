@@ -39,10 +39,10 @@ fn a_menu_opens_and_escape_closes_it() {
     assert!(pixel(&pixels, SIZE.0, 400, 300)[0] > 250, "the middle is free");
     let at = |x, y| overlay.is_at(x, y);
     // (the title bar moves the window, so only its buttons count)
-    assert_eq!([at(400.0, 590.0), at(30.0, 530.0), at(780.0, 18.0), at(400.0, 515.0), at(400.0, 18.0)], [true, true, true, false, false]);
+    assert_eq!([at(400.0, 590.0), at(30.0, 564.0), at(780.0, 18.0), at(400.0, 550.0), at(400.0, 18.0)], [true, true, true, false, false]);
 
-    // The subtitle button is somewhere in the lower row.
-    let opened = (150..500).step_by(10).any(|x| {
+    // The subtitle button is somewhere on the right.
+    let opened = (600..750).step_by(10).any(|x| {
         overlay.pointer_moved(x as f32, 580.0);
         for pressed in [true, false] {
             overlay.button(x as f32, 580.0, pressed);

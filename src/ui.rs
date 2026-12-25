@@ -10,8 +10,13 @@ use crate::video::{PlayerState, Track};
 
 /// The title bar's height, in points.
 pub const TITLE_HEIGHT: f32 = 36.0;
-/// The height of the controls at the bottom.
-const CONTROLS_HEIGHT: f32 = 76.0;
+/// The height of one row of the controls at the bottom, and the space above the first and below the last.
+const ROW: f32 = 34.0;
+const ROW_SPACE: f32 = 4.0;
+/// How wide everything beside the timeline is, from the volume to fullscreen. Its texts and font never change.
+const OTHERS_WIDTH: f32 = 392.0;
+/// A window narrower than this has the timeline in a row of its own: beside the others there would be too little of it left.
+const ONE_ROW_FROM: f32 = 700.0;
 /// The title bar and controls stay this long after the mouse stopped.
 const STAY: Duration = Duration::from_millis(1500);
 /// Then they fade for this long.
@@ -256,7 +261,9 @@ fn details(model: &UiModel) -> String {
 }
 
 fn controls(ctx: &Context, screen: Rect, model: &UiModel, video: &PlayerState, actions: &mut Vec<Action>) {
-    let bar = Rect::from_min_max(pos2(screen.left(), screen.bottom() - CONTROLS_HEIGHT), screen.max);
+    let one_row = screen.width() >= ONE_ROW_FROM;
+    let height = if one_row { ROW } else { 2.0 * ROW } + 2.0 * ROW_SPACE;
+    let bar = Rect::from_min_max(pos2(screen.left(), screen.bottom() - height), screen.max);
     // (egui moves an area up whose size it does not know yet. This one's is known, and the picture above it has to stay free)
     let area = Area::new(Id::unique("controls")).order(Order::Middle).fixed_pos(bar.min).constrain(false).default_size(bar.size());
     area.show(ctx, |ui| {
@@ -266,10 +273,15 @@ fn controls(ctx: &Context, screen: Rect, model: &UiModel, video: &PlayerState, a
         ui.painter().rect_filled(bar, 0.0, SHADE);
         ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
 
-        let row = |top: f32| Rect::from_min_size(pos2(bar.left() + 8.0, bar.top() + top), vec2(bar.width() - 16.0, 34.0));
+        let inside = bar.shrink2(vec2(8.0, ROW_SPACE));
+        let (first, others) = if one_row {
+            inside.split_left_right_at_x(inside.right() - OTHERS_WIDTH)
+        } else {
+            inside.split_top_bottom_at_y(inside.top() + ROW)
+        };
         let builder = |rect| egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center));
-        ui.scope_builder(builder(row(4.0)), |ui| timeline(ui, video, actions));
-        ui.scope_builder(builder(row(38.0)), |ui| {
+        ui.scope_builder(builder(first), |ui| timeline(ui, video, actions));
+        ui.scope_builder(builder(others), |ui| {
             volume(ui, video, actions);
             ui.add_space(8.0);
             speed(ui, video, actions);
@@ -480,10 +492,15 @@ mod tests {
 
     /// Draws twice, as egui needs to know its layout, and returns the names a screen reader gets, with the actions.
     fn run(ctx: &Context, model: &UiModel, events: Vec<egui::Event>) -> (Vec<(String, Rect)>, Vec<Action>) {
+        run_in(vec2(800.0, 600.0), ctx, model, events)
+    }
+
+    /// The same, in a window of this size.
+    fn run_in(size: Vec2, ctx: &Context, model: &UiModel, events: Vec<egui::Event>) -> (Vec<(String, Rect)>, Vec<Action>) {
         ctx.enable_accesskit();
         let mut result = (Vec::new(), Vec::new());
         for events in [Vec::new(), events] {
-            let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0)));
+            let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, size));
             let mut output = ctx.run_ui(egui::RawInput { screen_rect, events, ..Default::default() }, |ui| result.1 = draw(ui.ctx(), model));
             let nodes = output.platform_output.accesskit_update.take().unwrap().nodes;
             result.0 = nodes
@@ -540,6 +557,34 @@ mod tests {
         run(&ctx, &model(Some(&video)), click(&names, "Subtitles"));
         let (names, _) = run(&ctx, &model(Some(&video)), Vec::new());
         assert_eq!(run(&ctx, &model(Some(&video)), click(&names, "Off")).1, [Action::SelectSubtitle(None)]);
+    }
+
+    #[test]
+    fn the_other_controls_are_right_of_the_timeline_or_below_it_when_narrow() {
+        let track = Track { id: 7, title: "English".into(), selected: true };
+        // (the widest texts there are)
+        let video = PlayerState { duration: 36_000.0, position: 35_999.0, speed: 0.25, audio: vec![track.clone()], subtitles: vec![track], ..PlayerState::default() };
+        const OTHERS: [&str; 7] = ["Mute", "Volume", "Slower", "Faster", "Audio", "Subtitles", "Fullscreen"];
+        for (width, one_row) in [(480.0, false), (699.0, false), (700.0, true), (800.0, true), (3840.0, true)] {
+            let (names, _) = run_in(vec2(width, 600.0), &Context::default(), &model(Some(&video)), Vec::new());
+            let place = |name: &str| names.iter().find(|(other, _)| other == name).unwrap_or_else(|| panic!("no {name}: {names:?}")).1;
+            let timeline = place("Timeline");
+            assert!(timeline.width() >= 120.0, "{width}: the timeline is {} wide", timeline.width());
+            for (left, right) in OTHERS.iter().zip(&OTHERS[1..]) {
+                let gap = place(right).left() - place(left).right();
+                assert!(gap >= 0.0, "{width}: {left} is over {right}");
+                assert!(!one_row || gap < 60.0, "{width}: {gap} between {left} and {right}");
+            }
+            assert!(place("Fullscreen").right() <= width, "{width}: it is cut off");
+            if one_row {
+                assert_eq!(place("Mute").center().y, timeline.center().y);
+                assert!(place("Mute").left() > timeline.right());
+                // Nothing is wasted between the last two.
+                assert!(place("Fullscreen").left() - place("Subtitles").right() < 12.0, "{:?}", (place("Subtitles"), place("Fullscreen")));
+            } else {
+                assert!(place("Mute").top() >= timeline.bottom());
+            }
+        }
     }
 
     #[test]
