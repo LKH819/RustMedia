@@ -19,11 +19,11 @@ use crate::image::Picture;
 use crate::media::MediaKind;
 use crate::overlay::Overlay;
 use crate::session::{Layer, SHOW_ANYWAY, Session, Shown};
-use crate::settings::{Notches, Store};
+use crate::settings::{LastWindow, Notches, Startup, Store};
 use crate::timings::{self, mark};
 use crate::ui::{AutoHide, TITLE_HEIGHT, UiModel};
 use crate::video::Player;
-use crate::view::{initial_window_size, part_of_screen};
+use crate::view::{initial_window_size, part_of_screen, remembered_window_size};
 
 /// What is behind the picture.
 const BACKGROUND: [f32; 4] = [0.07, 0.07, 0.07, 1.0];
@@ -37,6 +37,9 @@ const EDGE: f64 = 6.0;
 const DRAG_FROM: f64 = 4.0;
 /// Two clicks within this time are a double-click.
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+
+/// The settings say how the window starts. They are read long before that, and later than this it starts without them.
+const FOR_SETTINGS: Duration = Duration::from_millis(100);
 
 /// If ending takes longer than this, something is stuck, and the process is ended from outside.
 const LAST_MOMENT: Duration = Duration::from_secs(3);
@@ -228,6 +231,8 @@ struct App {
     sized: bool,
     /// Where the program itself put the window.
     placed: Option<(PhysicalPosition<i32>, PhysicalSize<u32>)>,
+    /// How large the window is when it is neither maximized nor fullscreen, and whether it is maximized. For the next start.
+    last_window: Option<LastWindow>,
     pace: Pace,
     /// When `--then` is due.
     then_at: Option<Instant>,
@@ -260,6 +265,7 @@ impl App {
             visible: false,
             sized: false,
             placed: None,
+            last_window: None,
             pace: Pace::default(),
             then_at: None,
             failed: None,
@@ -268,8 +274,9 @@ impl App {
 
     /// Starts opening the file, then makes the window: neither has to wait for the other.
     fn start(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
-        let screen = event_loop.primary_monitor().or_else(|| event_loop.available_monitors().next()).map(|monitor| monitor.size());
-        let screen = screen.map_or((1920, 1080), |size| (size.width, size.height));
+        let screen = event_loop.primary_monitor().or_else(|| event_loop.available_monitors().next());
+        let scale = screen.as_ref().map_or(1.0, |monitor| monitor.scale_factor());
+        let screen = screen.map_or((1920, 1080), |monitor| (monitor.size().width, monitor.size().height));
         let proxy = self.proxy.clone();
         let wake = Arc::new(move || {
             let _ = proxy.send_event(Wake::Update);
@@ -279,7 +286,14 @@ impl App {
             mark(if fit.is_some() { "decoded" } else { "decoded in full" });
             picture
         });
-        let mut session = Session::new(part_of_screen(screen), decode, Box::new(Player::load), wake);
+        self.settings.wait(FOR_SETTINGS);
+        // (the first picture is made for this size, before the window is there)
+        let room = match (self.settings.get().startup, self.settings.last_window()) {
+            (Startup::Maximized | Startup::Fullscreen, _) | (Startup::Last, Some(LastWindow { maximized: true, .. })) => screen,
+            (Startup::Last, Some(last)) => remembered_window_size(last.size, screen, scale),
+            _ => part_of_screen(screen),
+        };
+        let mut session = Session::new(room, decode, Box::new(Player::load), wake);
         if self.options.mute {
             session.mute();
         }
@@ -313,23 +327,42 @@ impl App {
         Ok(())
     }
 
-    /// Shows the window in the middle of the screen, with the size of its first file. `None`: there is no such size yet.
+    /// Shows the window in the middle of the screen, as large as the settings say. `media`: the size of its first file, if there
+    /// is one yet.
     fn appear(&mut self, media: Option<(u32, u32)>) {
         let Some(window) = &self.window else { return };
         if self.sized || (self.visible && media.is_none()) {
             return;
         }
-        self.sized = media.is_some();
+        let startup = self.settings.get().startup;
+        let last = self.settings.last_window().filter(|_| startup == Startup::Last);
+        // (a size that does not come from the file is right from the start)
+        self.sized = media.is_some() || last.is_some() || matches!(startup, Startup::Maximized | Startup::Fullscreen);
         let place = |window: &Window| Some((window.outer_position().ok()?, window.inner_size()));
         // (someone who waited for a slow file may have put the window where they want it by now)
         let untouched = window.fullscreen().is_none() && !window.is_maximized() && (!self.visible || self.placed == place(window));
         if let Some(monitor) = window.current_monitor().filter(|_| untouched) {
             let (screen, corner) = (monitor.size(), monitor.position());
-            let (w, h) = initial_window_size(media.unwrap_or(PLAIN_SIZE), (screen.width, screen.height), window.scale_factor());
+            let (room, scale) = ((screen.width, screen.height), window.scale_factor());
+            let (w, h) = match last {
+                Some(last) => remembered_window_size(last.size, room, scale),
+                None => initial_window_size(media.unwrap_or(PLAIN_SIZE), room, scale),
+            };
             let _ = window.request_inner_size(PhysicalSize::new(w, h));
             let middle = |start: i32, screen: u32, size: u32| start + (screen.saturating_sub(size) / 2) as i32;
             window.set_outer_position(PhysicalPosition::new(middle(corner.x, screen.width, w), middle(corner.y, screen.height, h)));
             self.placed = place(window);
+        }
+        let points = window.inner_size().to_logical(window.scale_factor());
+        self.last_window = Some(LastWindow { size: (points.width, points.height), maximized: false });
+        // Now it has the size that it goes back to from these.
+        let cloaked = !self.visible && (startup == Startup::Maximized || last.is_some_and(|last| last.maximized));
+        if cloaked {
+            // (Windows shows a window to maximize it, and there is nothing in it yet)
+            crate::platform::cloak(window, true);
+            window.set_maximized(true);
+        } else if !self.visible && startup == Startup::Fullscreen {
+            window.set_fullscreen(Some(Fullscreen::Borderless(None)));
         }
         let size = window.inner_size();
         if let Some(session) = &mut self.session {
@@ -339,6 +372,9 @@ impl App {
         self.redraw();
         if let (Some(window), false) = (&self.window, self.visible) {
             window.set_visible(true);
+            if cloaked {
+                crate::platform::cloak(window, false);
+            }
             window.focus_window();
             // Now there is time for the full picture and the neighbours.
             if let Some(session) = &mut self.session {
@@ -384,6 +420,19 @@ impl App {
         if opened {
             self.pace = Pace::default();
             self.opened();
+        }
+    }
+
+    /// Notes how large the window is, for the next start.
+    fn note_window(&mut self) {
+        let (Some(window), Some(last)) = (&self.window, &mut self.last_window) else { return };
+        if !self.visible || window.fullscreen().is_some() || window.is_minimized() == Some(true) {
+            return;
+        }
+        last.maximized = window.is_maximized();
+        if !last.maximized {
+            let points = window.inner_size().to_logical(window.scale_factor());
+            last.size = (points.width, points.height);
         }
     }
 
@@ -856,6 +905,7 @@ impl ApplicationHandler<Wake> for App {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
+        self.note_window();
         let session = self.session.as_ref();
         let awake = session.is_some_and(Session::keeps_awake);
         if awake != self.awake {
@@ -869,6 +919,9 @@ impl ApplicationHandler<Wake> for App {
     }
 
     fn exiting(&mut self, _: &ActiveEventLoop) {
+        if let Some(last) = self.last_window.filter(|_| self.settings.get().startup == Startup::Last) {
+            self.settings.remember(last);
+        }
         // The window goes at once. mpv takes a moment longer, and nothing is lost if it never finishes.
         if let Some(window) = &self.window {
             window.set_visible(false);

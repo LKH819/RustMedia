@@ -38,6 +38,15 @@ pub fn initial_window_size(media: (u32, u32), screen: (u32, u32), scale: f64) ->
     (w.max(least(SMALLEST_WINDOW.0, screen.0)), h.max(least(SMALLEST_WINDOW.1, screen.1)))
 }
 
+/// The size of a window that was `points` large when it was closed, on a screen that may be another one now.
+pub fn remembered_window_size(points: (u32, u32), screen: (u32, u32), scale: f64) -> (u32, u32) {
+    let side = |points: u32, least: u32, screen: u32| {
+        let pixels = |points: u32| (f64::from(points) * scale).round() as u32;
+        pixels(points.max(least)).min(screen)
+    };
+    (side(points.0, SMALLEST_WINDOW.0, screen.0), side(points.1, SMALLEST_WINDOW.1, screen.1))
+}
+
 /// A picture's place in a window, in screen pixels.
 #[derive(Clone, Debug)]
 pub struct View {
@@ -257,6 +266,14 @@ mod tests {
         assert!(view.is_fit());
         view.zoom(500.0, (0.0, 0.0));
         assert_eq!(view.scale(), 32.0);
+    }
+
+    #[test]
+    fn a_remembered_window_fits_the_screen_it_opens_on() {
+        assert_eq!(remembered_window_size((960, 600), (3840, 2160), 1.0), (960, 600));
+        assert_eq!(remembered_window_size((960, 600), (3840, 2160), 1.5), (1440, 900));
+        assert_eq!(remembered_window_size((3000, 2000), (1920, 1080), 1.0), (1920, 1080));
+        assert_eq!(remembered_window_size((10, 10), (1920, 1080), 1.0), (480, 320));
     }
 
     #[test]

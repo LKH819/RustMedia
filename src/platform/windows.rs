@@ -44,6 +44,17 @@ pub fn settings_file() -> Option<PathBuf> {
     roaming.is_absolute().then(|| roaming.join("RustMedia").join("settings.toml"))
 }
 
+/// Keeps a window off the screen, whatever else is done to it, or lets it show again.
+pub fn cloak(window: &winit::window::Window, on: bool) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
+    let Ok(RawWindowHandle::Win32(handle)) = window.window_handle().map(|handle| handle.as_raw()) else { return };
+    let on = windows::core::BOOL::from(on);
+    // SAFETY: the window lives through the call, and the value is a live local of the size that is given.
+    let _ = unsafe { DwmSetWindowAttribute(HWND(handle.hwnd.get() as *mut _), DWMWA_CLOAK, (&raw const on).cast(), size_of_val(&on) as u32) };
+}
+
 /// How long ago this process was created. Zero if Windows does not say.
 pub fn process_age() -> Duration {
     let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);

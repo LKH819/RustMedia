@@ -531,7 +531,7 @@ mod tests {
         let open = |settings| UiModel { settings: Some((settings, None)), ..model(None) };
         let now = Settings { double_click: Press::Mute, ..Settings::default() };
         let (names, _) = run(&ctx, &open(now), Vec::new());
-        for name in ["Click", "Double-click", "Middle-click", "Scroll", "Ctrl + scroll", "Side buttons", "Mute"] {
+        for name in ["Click", "Double-click", "Middle-click", "Scroll", "Ctrl + scroll", "Side buttons", "Mute", "Startup size", "Fit the file"] {
             assert!(names.iter().any(|(other, _)| other == name), "no {name}: {names:?}");
         }
         // Its list opens, and a choice in it is the new setting.

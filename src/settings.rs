@@ -1,9 +1,11 @@
-//! What the person chose the mouse to do, for images and videos alike, and the file that keeps it.
+//! What the person chose: what the mouse does, for images and videos alike, and how the window starts. And the file that keeps
+//! it.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use crate::actions::{Action, SEEK_STEP, VOLUME_STEP};
 
@@ -147,6 +149,63 @@ impl Turn {
     }
 }
 
+/// How large the window is when it opens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Startup {
+    /// As large as its first file, as far as the screen allows.
+    File,
+    /// As it was when a window was last closed.
+    Last,
+    Maximized,
+    Fullscreen,
+}
+
+impl Choice for Startup {
+    fn key(self) -> &'static str {
+        match self {
+            Startup::File => "file",
+            Startup::Last => "last",
+            Startup::Maximized => "maximized",
+            Startup::Fullscreen => "fullscreen",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Startup::File => "Fit the file",
+            Startup::Last => "Same as last time",
+            Startup::Maximized => "Maximized",
+            Startup::Fullscreen => "Fullscreen",
+        }
+    }
+}
+
+/// How large the window was when it was closed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LastWindow {
+    /// In points, so it looks as large on a screen with another scaling. When it was maximized or fullscreen, its size before.
+    pub size: (u32, u32),
+    pub maximized: bool,
+}
+
+/// Its name in the file. The panel does not show it.
+const LAST_WINDOW: &str = "last_window";
+
+impl LastWindow {
+    /// From 960x600, or 960x600 maximized.
+    fn parse(text: &str) -> Option<LastWindow> {
+        let (size, state) = text.split_once(' ').unwrap_or((text, ""));
+        let (w, h) = size.split_once('x')?;
+        let side = |side: &str| side.parse().ok().filter(|side| (1..=100_000).contains(side));
+        Some(LastWindow { size: (side(w)?, side(h)?), maximized: state == "maximized" })
+    }
+
+    fn text(self) -> String {
+        let (w, h) = self.size;
+        format!("{w}x{h}{}", if self.maximized { " maximized" } else { "" })
+    }
+}
+
 /// Everything that can be set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Settings {
@@ -156,6 +215,7 @@ pub struct Settings {
     pub scroll: Turn,
     pub ctrl_scroll: Turn,
     pub side_buttons: Turn,
+    pub startup: Startup,
 }
 
 impl Default for Settings {
@@ -167,6 +227,7 @@ impl Default for Settings {
             scroll: Turn::Files,
             ctrl_scroll: Turn::Zoom,
             side_buttons: Turn::Files,
+            startup: Startup::File,
         }
     }
 }
@@ -182,6 +243,15 @@ const CLICK: &[Press] = &[Press::Play, Press::Nothing];
 const PRESS: &[Press] = &[Press::Fullscreen, Press::Fit, Press::Play, Press::NextFile, Press::Mute, Press::Close, Press::Nothing];
 const WHEEL: &[Turn] = &[Turn::Files, Turn::Zoom, Turn::Volume, Turn::Jump, Turn::Nothing];
 const SIDE: &[Turn] = &[Turn::Files, Turn::Jump, Turn::Nothing];
+const STARTUP: &[Startup] = &[Startup::File, Startup::Last, Startup::Maximized, Startup::Fullscreen];
+
+/// The file's lines, as names with what they are set to.
+fn entries(text: &str) -> impl Iterator<Item = (&str, &str)> {
+    text.trim_start_matches('\u{FEFF}').lines().filter_map(|line| {
+        let (key, value) = line.split('#').next()?.split_once('=')?;
+        Some((key.trim(), value.trim().trim_matches(['"', '\''])))
+    })
+}
 
 impl Settings {
     /// Shows every setting to the visitor, in the panel's order.
@@ -192,6 +262,7 @@ impl Settings {
         visitor.setting("scroll", "Scroll", WHEEL, &mut self.scroll);
         visitor.setting("ctrl_scroll", "Ctrl + scroll", WHEEL, &mut self.ctrl_scroll);
         visitor.setting("side_buttons", "Side buttons", SIDE, &mut self.side_buttons);
+        visitor.setting("startup_size", "Startup size", STARTUP, &mut self.startup);
     }
 
     /// From the file's text. What is missing or not understood has its default.
@@ -203,12 +274,8 @@ impl Settings {
                 *value = offered.iter().copied().find(|choice| choice.key() == *written).unwrap_or(*value);
             }
         }
-        let lines = text.trim_start_matches('\u{FEFF}').lines().filter_map(|line| {
-            let (key, value) = line.split('#').next()?.split_once('=')?;
-            Some((key.trim(), value.trim().trim_matches(['"', '\''])))
-        });
         let mut settings = Settings::default();
-        settings.visit(&mut Reader(lines.collect()));
+        settings.visit(&mut Reader(entries(text).collect()));
         settings
     }
 
@@ -220,14 +287,25 @@ impl Settings {
                 self.0 += &format!("{key} = \"{}\"  # {}\n", value.key(), offered.join(", "));
             }
         }
-        let mut writer = Writer("# What the mouse does in RustMedia. The panel behind the gear writes this file.\n".into());
+        let mut writer = Writer("# RustMedia's settings. The panel behind the gear writes this file.\n".into());
         self.visit(&mut writer);
         writer.0
     }
+}
 
-    fn read(path: &Path) -> Settings {
+/// What the file holds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Kept {
+    settings: Settings,
+    last: Option<LastWindow>,
+}
+
+impl Kept {
+    fn read(path: &Path) -> Kept {
         // (no file is how everyone starts)
-        std::fs::read(path).map(|bytes| Settings::parse(&String::from_utf8_lossy(&bytes))).unwrap_or_default()
+        let text = std::fs::read(path).map(|bytes| String::from_utf8_lossy(&bytes).into_owned()).unwrap_or_default();
+        let last = entries(&text).find(|(key, _)| *key == LAST_WINDOW).and_then(|(_, value)| LastWindow::parse(value));
+        Kept { settings: Settings::parse(&text), last }
     }
 
     fn write(self, path: &Path) -> std::io::Result<()> {
@@ -236,7 +314,8 @@ impl Settings {
         }
         // (beside it first: whatever happens, there is always one whole file)
         let new = path.with_extension(format!("{}.new", std::process::id()));
-        std::fs::write(&new, self.text())?;
+        let last = self.last.map(|last| format!("{LAST_WINDOW} = \"{}\"\n", last.text())).unwrap_or_default();
+        std::fs::write(&new, self.settings.text() + &last)?;
         std::fs::rename(&new, path).inspect_err(|_| _ = std::fs::remove_file(&new))
     }
 }
@@ -245,17 +324,19 @@ impl Settings {
 enum Task {
     Read(u64),
     Write(Settings),
+    Remember(LastWindow),
 }
 
 /// What it answers.
 enum Answer {
-    Read(u64, Settings),
+    Read(u64, Kept),
     Written(Result<(), String>),
 }
 
 /// The settings that count now. The file is read and written on another thread, as a disk may take its time.
 pub struct Store {
     settings: Settings,
+    last: Option<LastWindow>,
     changes: u64,
     error: Option<String>,
     /// `None` only while it is dropped.
@@ -273,16 +354,22 @@ impl Store {
         let thread = std::thread::spawn(move || {
             for task in inbox {
                 let answer = match (task, &path) {
-                    (Task::Read(changes), Some(path)) => Answer::Read(changes, Settings::read(path)),
-                    (Task::Write(settings), Some(path)) => Answer::Written(settings.write(path).map_err(|e| e.to_string())),
+                    (Task::Read(changes), Some(path)) => Answer::Read(changes, Kept::read(path)),
+                    // (each changes only its own part: the rest may come from another window)
+                    (Task::Write(settings), Some(path)) => {
+                        Answer::Written(Kept { settings, ..Kept::read(path) }.write(path).map_err(|e| e.to_string()))
+                    }
+                    (Task::Remember(last), Some(path)) => {
+                        Answer::Written(Kept { last: Some(last), ..Kept::read(path) }.write(path).map_err(|e| e.to_string()))
+                    }
                     (Task::Read(_), None) => continue,
-                    (Task::Write(_), None) => Answer::Written(Err("there is no folder for settings".into())),
+                    (Task::Write(_) | Task::Remember(_), None) => Answer::Written(Err("there is no folder for settings".into())),
                 };
                 let _ = sender.send(answer);
                 wake();
             }
         });
-        let store = Store { settings: Settings::default(), changes: 0, error: None, tasks: Some(tasks), answers, thread: Some(thread) };
+        let store = Store { settings: Settings::default(), last: None, changes: 0, error: None, tasks: Some(tasks), answers, thread: Some(thread) };
         store.reload();
         store
     }
@@ -301,15 +388,36 @@ impl Store {
     /// Takes in what was read. True when something changed.
     pub fn update(&mut self) -> bool {
         let before = (self.settings, self.error.clone());
-        for answer in self.answers.try_iter() {
-            match answer {
-                // (what was read before the last change is old)
-                Answer::Read(changes, settings) if changes == self.changes => self.settings = settings,
-                Answer::Read(..) => {}
-                Answer::Written(result) => self.error = result.err(),
-            }
+        while let Ok(answer) = self.answers.try_recv() {
+            self.take(answer);
         }
         before != (self.settings, self.error.clone())
+    }
+
+    /// Waits for the first answer, but no longer than this. The file is small, and was asked for a while ago.
+    pub fn wait(&mut self, most: Duration) {
+        if let Ok(answer) = self.answers.recv_timeout(most) {
+            self.take(answer);
+        }
+    }
+
+    fn take(&mut self, answer: Answer) {
+        match answer {
+            // (what was read before the last change is old)
+            Answer::Read(changes, kept) if changes == self.changes => (self.settings, self.last) = (kept.settings, kept.last),
+            Answer::Read(..) => {}
+            Answer::Written(result) => self.error = result.err(),
+        }
+    }
+
+    /// How large the last window was, if that was kept.
+    pub fn last_window(&self) -> Option<LastWindow> {
+        self.last
+    }
+
+    /// Keeps how large this window is, for the next one.
+    pub fn remember(&self, last: LastWindow) {
+        self.ask(Task::Remember(last));
     }
 
     pub fn get(&self) -> Settings {
@@ -350,7 +458,9 @@ mod tests {
         scroll: Turn::Volume,
         ctrl_scroll: Turn::Jump,
         side_buttons: Turn::Jump,
+        startup: Startup::Last,
     };
+    const LAST: LastWindow = LastWindow { size: (960, 600), maximized: true };
 
     #[test]
     fn the_file_keeps_every_setting() {
@@ -386,7 +496,7 @@ mod tests {
         let (mut second, woken) = open();
         assert_eq!(second.get(), OTHER);
         // Another window changes the file, and this one looks again.
-        Settings::default().write(&path).unwrap();
+        Kept::default().write(&path).unwrap();
         second.reload();
         woken.recv().unwrap();
         assert!(second.update());
@@ -400,6 +510,40 @@ mod tests {
         second.update();
         assert_eq!((second.get(), second.error()), (OTHER, None));
         assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 1, "nothing is left beside the file");
+    }
+
+    #[test]
+    fn the_last_window_is_kept_beside_the_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let open = || {
+            let mut store = Store::open(Some(path.clone()), Arc::new(|| {}));
+            store.wait(Duration::from_secs(10));
+            store
+        };
+        let mut first = open();
+        assert_eq!(first.last_window(), None);
+        first.set(OTHER);
+        let second = open(); // (opened before the first one closes, so it may not know the change)
+        first.remember(LAST);
+        drop(first);
+        assert_eq!(Kept::read(&path), Kept { settings: OTHER, last: Some(LAST) });
+        let small = LastWindow { size: (480, 320), maximized: false };
+        second.remember(small);
+        drop(second);
+        assert_eq!(Kept::read(&path), Kept { settings: OTHER, last: Some(small) }, "closing a window changes no setting");
+        let mut third = open();
+        third.set(Settings::default());
+        drop(third);
+        assert_eq!(Kept::read(&path), Kept { settings: Settings::default(), last: Some(small) });
+    }
+
+    #[test]
+    fn a_last_window_that_makes_no_sense_is_none() {
+        assert_eq!(LastWindow::parse("960x600 maximized"), Some(LAST));
+        for text in ["", "x", "960", "0x600", "-5x600", "960x600000000", "960xNaN", "99999999999999x5"] {
+            assert_eq!(LastWindow::parse(text), None, "{text:?}");
+        }
     }
 
     #[test]
