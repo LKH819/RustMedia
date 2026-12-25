@@ -1,7 +1,7 @@
 //! Shared by the tests that need a window.
 #![allow(dead_code)]
 
-use rustmedia::gpu::d3d11::D3d11Gpu;
+use rustmedia::gpu::d3d11::{D3d11Gpu, Kit};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP};
 use windows::core::w;
@@ -21,7 +21,7 @@ impl HiddenWindow {
     }
 
     pub fn gpu(&self) -> D3d11Gpu {
-        D3d11Gpu::new(self.hwnd.0 as isize, self.w, self.h).unwrap()
+        D3d11Gpu::new(Kit::new().unwrap(), self.hwnd.0 as isize, self.w, self.h).unwrap()
     }
 }
 

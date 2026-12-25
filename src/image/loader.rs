@@ -74,6 +74,8 @@ struct State {
     whole: Option<Stamp>,
     /// Pictures made for a window, the latest used last.
     kept: Vec<Kept>,
+    /// Only the preview of the file that is shown is read for now.
+    only_first: bool,
     stopping: bool,
 }
 
@@ -129,6 +131,13 @@ impl Loader {
         self.shared.work.notify_all();
     }
 
+    /// While `on`, only the preview of the file that is shown is read, and the rest waits. For the program's start, where full
+    /// pictures and neighbours would take the processor from what the first picture still needs.
+    pub fn only_first(&mut self, on: bool) {
+        self.shared.state().only_first = on;
+        self.shared.work.notify_all();
+    }
+
     /// A picture that is ready for this room, to be shown at once.
     ///
     /// The window thread calls this, so it touches no file. [`Loader::show`] looks whether the file has changed since.
@@ -167,6 +176,7 @@ impl State {
             && !self.running.iter().any(current)
             && !self.queue.iter().any(|job| !job.neighbour);
         let at = self.queue.iter().position(|job| match (job.neighbour, job.detail) {
+            _ if self.only_first && (job.neighbour || job.detail == Detail::Full) => false,
             (true, _) => neighbour_allowed,
             (false, Detail::Full) => full_allowed,
             (false, Detail::Preview) => true,
@@ -321,6 +331,19 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(5), "no {what}");
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn at_the_start_only_the_first_preview_is_read() {
+        let fake = Arc::new(Fake::default());
+        let (mut loader, dir) = fake.loader();
+        loader.only_first(true);
+        loader.show(Some((&dir.path().join("b"), FIT)), [Some(dir.path().join("a")), Some(dir.path().join("c"))], FIT);
+        wait_until("preview", || !loader.poll().is_empty());
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(fake.calls(), [("b".to_owned(), Detail::Preview)]);
+        loader.only_first(false);
+        wait_until("everything", || fake.calls().len() == 4);
     }
 
     /// Collects results until the full picture is there.

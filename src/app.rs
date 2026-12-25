@@ -14,7 +14,7 @@ use winit::raw_window_handle::HasWindowHandle;
 use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Window, WindowId};
 
 use crate::actions::{Action, VOLUME_STEP, action_for_key};
-use crate::gpu::{self, Gpu, GpuError, TextureId, Vertex};
+use crate::gpu::{self, Gpu, GpuError, Prepared, TextureId, Vertex};
 use crate::image::Picture;
 use crate::media::MediaKind;
 use crate::overlay::Overlay;
@@ -68,8 +68,9 @@ enum Wake {
 
 /// Opens the window and runs until it is closed.
 pub fn run(options: Options) -> Result<(), String> {
+    let prepared = gpu::prepare();
     let event_loop = EventLoop::<Wake>::with_user_event().build().map_err(|e| e.to_string())?;
-    let mut app = App::new(options, event_loop.create_proxy());
+    let mut app = App::new(options, event_loop.create_proxy(), prepared);
     event_loop.run_app(&mut app).map_err(|e| e.to_string())?;
     app.failed.map_or(Ok(()), Err)
 }
@@ -119,10 +120,10 @@ struct Canvas {
 }
 
 impl Canvas {
-    fn new(window: &Window) -> Result<Canvas, GpuError> {
+    fn new(prepared: Prepared, window: &Window) -> Result<Canvas, GpuError> {
         let handle = window.window_handle().map_err(|e| GpuError::Other(e.to_string()))?.as_raw();
         let size = window.inner_size();
-        Ok(Canvas { gpu: gpu::create(handle, size.width, size.height)?, textures: Vec::new() })
+        Ok(Canvas { gpu: gpu::create(prepared, handle, size.width, size.height)?, textures: Vec::new() })
     }
 
     /// The texture with this frame of the picture, made now if there is none.
@@ -195,6 +196,8 @@ struct App {
     // (dropped in this order: mpv lets go of the surface, and the surface has to go before its window)
     session: Option<Session>,
     canvas: Option<Canvas>,
+    /// The first canvas's device, started before the window.
+    prepared: Option<Prepared>,
     window: Option<Window>,
     /// The title bar and controls. Made when they first show, so that a first picture does not wait for them.
     overlay: Option<Overlay>,
@@ -223,10 +226,11 @@ struct App {
 }
 
 impl App {
-    fn new(options: Options, proxy: EventLoopProxy<Wake>) -> App {
+    fn new(options: Options, proxy: EventLoopProxy<Wake>, prepared: Prepared) -> App {
         App {
             options,
             proxy,
+            prepared: Some(prepared),
             session: None,
             canvas: None,
             window: None,
@@ -264,6 +268,7 @@ impl App {
         if self.options.mute {
             session.mute();
         }
+        session.only_first(true);
         if let Some(file) = &self.options.file {
             session.open(file, Instant::now());
         }
@@ -283,7 +288,8 @@ impl App {
         }
         let window = event_loop.create_window(attributes).map_err(|e| e.to_string())?;
         mark("window");
-        self.canvas = Some(Canvas::new(&window).map_err(|e| e.to_string())?);
+        let prepared = self.prepared.take().unwrap_or_else(gpu::prepare);
+        self.canvas = Some(Canvas::new(prepared, &window).map_err(|e| e.to_string())?);
         mark("device");
         self.window = Some(window);
         if self.options.file.is_none() {
@@ -315,6 +321,10 @@ impl App {
         if let (Some(window), false) = (&self.window, self.visible) {
             window.set_visible(true);
             window.focus_window();
+            // Now there is time for the full picture and the neighbours.
+            if let Some(session) = &mut self.session {
+                session.only_first(false);
+            }
         }
         self.visible = true;
     }
@@ -387,7 +397,7 @@ impl App {
         }
         self.canvas = None; // (a window can have one surface at a time)
         self.overlay = None; // (its fonts were on the old device)
-        let canvas = self.canvas.insert(Canvas::new(window)?);
+        let canvas = self.canvas.insert(Canvas::new(gpu::prepare(), window)?);
         if let Some(player) = player {
             player.attach(&canvas.gpu.video_target()).map_err(GpuError::Other)?;
         }

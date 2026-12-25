@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use ffi::{Event, Format, Mpv, RenderContext, Value};
 
 use crate::gpu::VideoTarget;
-use crate::timings;
+use crate::{platform, timings};
 
 /// mpv's file name on this system.
 const LIBRARY: &str = if cfg!(windows) { "libmpv-2.dll" } else { "libmpv.2.dylib" };
@@ -137,21 +137,25 @@ impl Player {
     /// Starts loading mpv and returns at once. `wake` is called, from any thread, when there is something new to show. If
     /// mpv cannot be loaded, [`PlayerState::error`] says why.
     pub fn load(wake: Arc<dyn Fn() + Send + Sync>) -> Player {
-        Player::start(wake, &[("vo", "libmpv")])
+        // (mpv translates its shaders for Direct3D, which takes longer than opening a video. With this it does so only once)
+        let cache = platform::cache_folder().and_then(|folder| folder.join("shaders").into_os_string().into_string().ok());
+        let cache = cache.map(|folder| (SHADER_CACHE, folder));
+        Player::start(wake, [("vo", "libmpv".to_owned())].into_iter().chain(cache).collect())
     }
 
     /// A player without sound for the tests, and without a picture when `headless`.
     #[doc(hidden)]
     pub fn load_for_tests(headless: bool, wake: Arc<dyn Fn() + Send + Sync>) -> Player {
-        Player::start(wake, if headless { &[("vo", "null"), ("ao", "null")] } else { &[("vo", "libmpv"), ("ao", "null")] })
+        let picture = if headless { "null" } else { "libmpv" };
+        Player::start(wake, vec![("vo", picture.to_owned()), ("ao", "null".to_owned())])
     }
 
-    fn start(wake: Arc<dyn Fn() + Send + Sync>, output: &'static [(&'static str, &'static str)]) -> Player {
+    fn start(wake: Arc<dyn Fn() + Send + Sync>, output: Vec<(&'static str, String)>) -> Player {
         let shared = Arc::new(Shared { state: Mutex::default(), mpv: OnceLock::new(), wake });
         let (messages, inbox) = channel();
         let theirs = shared.clone();
         std::thread::spawn(move || {
-            if let Err(message) = control(&theirs, &inbox, output) {
+            if let Err(message) = control(&theirs, &inbox, &output) {
                 *theirs.state() = PlayerState { error: Some(message), ..PlayerState::default() };
                 (theirs.wake)();
             }
@@ -259,12 +263,19 @@ const OBSERVED: [(&str, Format); 14] = [
     (SYNC, Format::Double),
 ];
 
+/// mpv's option for the folder with its translated shaders.
+const SHADER_CACHE: &str = "gpu-shader-cache-dir";
+
 /// Changes with every frame, so it is only asked for when someone measures.
 const SYNC: &str = "avsync";
 
 /// Loads mpv and runs it until the player is dropped.
-fn control(shared: &Shared, inbox: &Receiver<Message>, output: &[(&str, &str)]) -> Result<(), String> {
+fn control(shared: &Shared, inbox: &Receiver<Message>, output: &[(&str, String)]) -> Result<(), String> {
     let mpv = Mpv::load(&library()?)?;
+    if let Some((_, folder)) = output.iter().find(|(name, _)| *name == SHADER_CACHE) {
+        // (mpv does not make it. Without it everything works, only slower)
+        let _ = std::fs::create_dir_all(folder);
+    }
     let options = [
         // nothing of the user's own mpv, no scripts, no keys and no output of its own
         ("config", "no"),
@@ -288,7 +299,7 @@ fn control(shared: &Shared, inbox: &Receiver<Message>, output: &[(&str, &str)]) 
         // an image stays (mpv gets the ones that no image decoder could read)
         ("image-display-duration", "inf"),
     ];
-    for (name, value) in options.iter().chain(output) {
+    for (name, value) in options.into_iter().chain(output.iter().map(|(name, value)| (*name, value.as_str()))) {
         mpv.option(name, value)?;
     }
     mpv.initialize()?;
@@ -301,7 +312,7 @@ fn control(shared: &Shared, inbox: &Receiver<Message>, output: &[(&str, &str)]) 
     let _ = shared.mpv.set(mpv);
     let mut file = File::default();
     // Without a window to draw in, mpv would open the video without its picture, so files wait for one.
-    let mut attached = output.contains(&("vo", "null"));
+    let mut attached = output.iter().any(|(name, value)| *name == "vo" && value == "null");
     let mut waiting = None;
     'run: loop {
         // (first the messages: one may have come before `shared.mpv` was set, with nobody to wake)

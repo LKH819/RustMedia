@@ -111,11 +111,22 @@ fn check_size(w: u32, h: u32, rgba: &[u8]) -> Result<(), GpuError> {
     Ok(())
 }
 
-/// The drawing surface of a window, `w` by `h` pixels.
-pub fn create(window: raw_window_handle::RawWindowHandle, w: u32, h: u32) -> Result<Box<dyn Gpu>, GpuError> {
+/// The graphics device, on its way.
+#[cfg(windows)]
+pub struct Prepared(std::thread::JoinHandle<Result<d3d11::Kit, GpuError>>);
+
+/// Starts making the graphics device on another thread. It takes longer than anything else at the start, and needs no window.
+#[cfg(windows)]
+pub fn prepare() -> Prepared {
+    Prepared(std::thread::spawn(d3d11::Kit::new))
+}
+
+/// The drawing surface of a window, `w` by `h` pixels, once its device is ready.
+pub fn create(prepared: Prepared, window: raw_window_handle::RawWindowHandle, w: u32, h: u32) -> Result<Box<dyn Gpu>, GpuError> {
+    let Ok(kit) = prepared.0.join() else { return Err(GpuError::Other("the graphics device could not be made".into())) };
     match window {
         #[cfg(windows)]
-        raw_window_handle::RawWindowHandle::Win32(handle) => Ok(Box::new(d3d11::D3d11Gpu::new(handle.hwnd.get(), w, h)?)),
+        raw_window_handle::RawWindowHandle::Win32(handle) => Ok(Box::new(d3d11::D3d11Gpu::new(kit?, handle.hwnd.get(), w, h)?)),
         _ => Err(GpuError::Other("this kind of window is not supported".into())),
     }
 }

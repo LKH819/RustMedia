@@ -105,14 +105,10 @@ impl StreamBuffer {
     }
 }
 
-/// A window's Direct3D 11 device and swap chain.
-pub struct D3d11Gpu {
+/// The device, and everything on it that does not depend on a window.
+pub struct Kit {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
-    swap_chain: IDXGISwapChain1,
-    /// The frame being drawn. `None` only while the swap chain is being resized.
-    back_buffer: Option<(ID3D11Texture2D, ID3D11RenderTargetView)>,
-    size: (u32, u32),
     max_side: u32,
     vertex_shader: ID3D11VertexShader,
     pixel_shader: ID3D11PixelShader,
@@ -121,6 +117,15 @@ pub struct D3d11Gpu {
     rasterizer: ID3D11RasterizerState,
     linear: ID3D11SamplerState,
     nearest: ID3D11SamplerState,
+}
+
+/// A window's Direct3D 11 device and swap chain.
+pub struct D3d11Gpu {
+    kit: Kit,
+    swap_chain: IDXGISwapChain1,
+    /// The frame being drawn. `None` only while the swap chain is being resized.
+    back_buffer: Option<(ID3D11Texture2D, ID3D11RenderTargetView)>,
+    size: (u32, u32),
     vertices: StreamBuffer,
     indices: StreamBuffer,
     screen: StreamBuffer,
@@ -128,35 +133,12 @@ pub struct D3d11Gpu {
     next_id: u32,
 }
 
-impl D3d11Gpu {
-    /// Makes the device and swap chain of a window, `w` by `h` pixels.
-    pub fn new(hwnd: isize, w: u32, h: u32) -> Result<D3d11Gpu, GpuError> {
+impl Kit {
+    /// Makes the device. Loading the graphics card's driver takes about 0.2 s, so this is worth starting early.
+    pub fn new() -> Result<Kit, GpuError> {
         let (device, context) = make_device()?;
-        let size = (w.max(1), h.max(1));
         // SAFETY: plain Direct3D set-up; every pointer is to a live local.
         unsafe {
-            let dxgi: IDXGIDevice1 = device.cast().map_err(failed("opening DXGI"))?;
-            // (one frame waiting at most: the picture follows the mouse more closely)
-            let _ = dxgi.SetMaximumFrameLatency(1);
-            let factory: IDXGIFactory2 = dxgi.GetAdapter().and_then(|a| a.GetParent()).map_err(failed("opening DXGI"))?;
-            let hwnd = HWND(hwnd as *mut c_void);
-            let desc = DXGI_SWAP_CHAIN_DESC1 {
-                Width: size.0,
-                Height: size.1,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: 2,
-                // (stretching would make the picture wobble while the window is resized)
-                Scaling: DXGI_SCALING_NONE,
-                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-                AlphaMode: DXGI_ALPHA_MODE_IGNORE,
-                ..Default::default()
-            };
-            let swap_chain = factory.CreateSwapChainForHwnd(&device, hwnd, &desc, None, None).map_err(failed("making the swap chain"))?;
-            // (Alt+Enter would switch to exclusive fullscreen behind the app's back)
-            let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
-
             let vs = compile(s!("vs"), s!("vs_4_0"))?;
             let ps = compile(s!("ps"), s!("ps_4_0"))?;
             let element = |name, format, offset: usize| D3D11_INPUT_ELEMENT_DESC {
@@ -215,7 +197,7 @@ impl D3d11Gpu {
             let (linear, nearest) = (sampler(D3D11_FILTER_MIN_MAG_MIP_LINEAR)?, sampler(D3D11_FILTER_MIN_LINEAR_MAG_POINT_MIP_LINEAR)?);
 
             let max_side = if device.GetFeatureLevel().0 >= D3D_FEATURE_LEVEL_11_0.0 { 16384 } else { 8192 };
-            let mut gpu = D3d11Gpu {
+            Ok(Kit {
                 vertex_shader: made("making a shader", vertex_shader)?,
                 pixel_shader: made("making a shader", pixel_shader)?,
                 layout: made("making the vertex layout", layout)?,
@@ -223,12 +205,48 @@ impl D3d11Gpu {
                 rasterizer: made("making the rasterizer state", rasterizer)?,
                 device,
                 context,
-                swap_chain,
-                back_buffer: None,
-                size,
                 max_side,
                 linear,
                 nearest,
+            })
+        }
+    }
+}
+
+impl D3d11Gpu {
+    /// Makes the swap chain of a window, `w` by `h` pixels.
+    pub fn new(kit: Kit, hwnd: isize, w: u32, h: u32) -> Result<D3d11Gpu, GpuError> {
+        let device = &kit.device;
+        let size = (w.max(1), h.max(1));
+        // SAFETY: plain Direct3D set-up; every pointer is to a live local.
+        unsafe {
+            let dxgi: IDXGIDevice1 = device.cast().map_err(failed("opening DXGI"))?;
+            // (one frame waiting at most: the picture follows the mouse more closely)
+            let _ = dxgi.SetMaximumFrameLatency(1);
+            let factory: IDXGIFactory2 = dxgi.GetAdapter().and_then(|a| a.GetParent()).map_err(failed("opening DXGI"))?;
+            let hwnd = HWND(hwnd as *mut c_void);
+            let desc = DXGI_SWAP_CHAIN_DESC1 {
+                Width: size.0,
+                Height: size.1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                // (stretching would make the picture wobble while the window is resized)
+                Scaling: DXGI_SCALING_NONE,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+                ..Default::default()
+            };
+            let swap_chain = factory.CreateSwapChainForHwnd(device, hwnd, &desc, None, None).map_err(failed("making the swap chain"))?;
+            // (Alt+Enter would switch to exclusive fullscreen behind the app's back)
+            let _ = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
+
+            let mut gpu = D3d11Gpu {
+                kit,
+                swap_chain,
+                back_buffer: None,
+                size,
                 vertices: StreamBuffer::new(D3D11_BIND_VERTEX_BUFFER),
                 indices: StreamBuffer::new(D3D11_BIND_INDEX_BUFFER),
                 screen: StreamBuffer::new(D3D11_BIND_CONSTANT_BUFFER),
@@ -246,7 +264,7 @@ impl D3d11Gpu {
         // SAFETY: plain Direct3D calls on live objects.
         let texture = unsafe {
             let texture: ID3D11Texture2D = self.swap_chain.GetBuffer(0).map_err(failed("opening the back buffer"))?;
-            self.device.CreateRenderTargetView(&texture, None, Some(&mut view)).map_err(failed("opening the back buffer"))?;
+            self.kit.device.CreateRenderTargetView(&texture, None, Some(&mut view)).map_err(failed("opening the back buffer"))?;
             texture
         };
         self.back_buffer = Some((texture, made("opening the back buffer", view)?));
@@ -299,7 +317,7 @@ fn make_device() -> Result<(ID3D11Device, ID3D11DeviceContext), GpuError> {
 
 impl Gpu for D3d11Gpu {
     fn max_texture_side(&self) -> u32 {
-        self.max_side
+        self.kit.max_side
     }
 
     fn create_texture(&mut self, w: u32, h: u32, rgba: &[u8], mipmaps: bool) -> Result<TextureId, GpuError> {
@@ -324,13 +342,13 @@ impl Gpu for D3d11Gpu {
         let (texture, view) = unsafe {
             // (a texture with mipmaps cannot take its first level here alone: it is uploaded below)
             let initial = (!mipmaps).then_some(&data as *const _);
-            self.device.CreateTexture2D(&desc, initial, Some(&mut texture)).map_err(failed("making a texture"))?;
+            self.kit.device.CreateTexture2D(&desc, initial, Some(&mut texture)).map_err(failed("making a texture"))?;
             let texture = made("making a texture", texture)?;
-            self.device.CreateShaderResourceView(&texture, None, Some(&mut view)).map_err(failed("making a texture"))?;
+            self.kit.device.CreateShaderResourceView(&texture, None, Some(&mut view)).map_err(failed("making a texture"))?;
             let view = made("making a texture", view)?;
             if mipmaps {
-                self.context.UpdateSubresource(&texture, 0, None, rgba.as_ptr().cast(), w * 4, 0);
-                self.context.GenerateMips(&view);
+                self.kit.context.UpdateSubresource(&texture, 0, None, rgba.as_ptr().cast(), w * 4, 0);
+                self.kit.context.GenerateMips(&view);
             }
             (texture, view)
         };
@@ -354,7 +372,7 @@ impl Gpu for D3d11Gpu {
         }
         let area = D3D11_BOX { left: x, top: y, front: 0, right: x + w, bottom: y + h, back: 1 };
         // SAFETY: the area is inside the texture and `rgba` holds w * h pixels, both checked above.
-        unsafe { self.context.UpdateSubresource(texture, 0, Some(&area), rgba.as_ptr().cast(), w * 4, 0) };
+        unsafe { self.kit.context.UpdateSubresource(texture, 0, Some(&area), rgba.as_ptr().cast(), w * 4, 0) };
         Ok(())
     }
 
@@ -371,8 +389,8 @@ impl Gpu for D3d11Gpu {
         self.back_buffer = None;
         // SAFETY: no reference to the old buffers is left.
         unsafe {
-            self.context.ClearState();
-            self.context.Flush();
+            self.kit.context.ClearState();
+            self.kit.context.Flush();
             self.swap_chain.ResizeBuffers(0, size.0, size.1, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0)).map_err(failed("resizing"))?;
         }
         self.size = size;
@@ -382,7 +400,7 @@ impl Gpu for D3d11Gpu {
     fn begin_frame(&mut self, clear: [f32; 4]) -> Result<(), GpuError> {
         let (_, view) = self.frame()?;
         // SAFETY: the view is alive.
-        unsafe { self.context.ClearRenderTargetView(view, &clear) };
+        unsafe { self.kit.context.ClearRenderTargetView(view, &clear) };
         Ok(())
     }
 
@@ -393,12 +411,12 @@ impl Gpu for D3d11Gpu {
             return;
         }
         let (w, h) = self.size;
-        let context = &self.context;
+        let context = &self.kit.context;
         let written = self
             .vertices
-            .write(&self.device, context, vertices)
-            .and_then(|()| self.indices.write(&self.device, context, indices))
-            .and_then(|()| self.screen.write(&self.device, context, &[w as f32, h as f32, 0.0, 0.0]));
+            .write(&self.kit.device, context, vertices)
+            .and_then(|()| self.indices.write(&self.kit.device, context, indices))
+            .and_then(|()| self.screen.write(&self.kit.device, context, &[w as f32, h as f32, 0.0, 0.0]));
         if written.is_err() {
             // (a lost device: `present` reports it)
             return;
@@ -411,26 +429,26 @@ impl Gpu for D3d11Gpu {
             bottom: clip.y.saturating_add(clip.h).min(h) as i32,
         };
         let sampler = match filter {
-            Filter::Linear => &self.linear,
-            Filter::Nearest => &self.nearest,
+            Filter::Linear => &self.kit.linear,
+            Filter::Nearest => &self.kit.nearest,
         };
         // Everything is set for every draw: mpv draws with the same context and does not put its state back.
         // SAFETY: all objects are alive, and every index was checked against the vertices above.
         unsafe {
-            context.IASetInputLayout(&self.layout);
+            context.IASetInputLayout(&self.kit.layout);
             context.IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             context.IASetVertexBuffers(0, 1, Some(&self.vertices.buffer), Some(&(size_of::<Vertex>() as u32)), Some(&0));
             context.IASetIndexBuffer(self.indices.buffer.as_ref(), DXGI_FORMAT_R32_UINT, 0);
-            context.VSSetShader(&self.vertex_shader, None);
+            context.VSSetShader(&self.kit.vertex_shader, None);
             context.VSSetConstantBuffers(0, Some(std::slice::from_ref(&self.screen.buffer)));
-            context.PSSetShader(&self.pixel_shader, None);
+            context.PSSetShader(&self.kit.pixel_shader, None);
             context.PSSetShaderResources(0, Some(&[Some(texture.view.clone())]));
             context.PSSetSamplers(0, Some(&[Some(sampler.clone())]));
-            context.RSSetState(&self.rasterizer);
+            context.RSSetState(&self.kit.rasterizer);
             let viewport = D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: w as f32, Height: h as f32, MinDepth: 0.0, MaxDepth: 1.0 };
             context.RSSetViewports(Some(&[viewport]));
             context.RSSetScissorRects(Some(&[scissor]));
-            context.OMSetBlendState(&self.blend, None, u32::MAX);
+            context.OMSetBlendState(&self.kit.blend, None, u32::MAX);
             context.OMSetDepthStencilState(None, 0);
             context.OMSetRenderTargets(Some(&[Some(target.clone())]), None);
             context.DrawIndexed(indices.len() as u32, 0, 0);
@@ -439,7 +457,7 @@ impl Gpu for D3d11Gpu {
 
     fn video_target(&self) -> VideoTarget {
         let texture = self.back_buffer.as_ref().map_or(std::ptr::null_mut(), |(texture, _)| texture.as_raw());
-        VideoTarget::D3d11 { device: self.device.as_raw(), texture }
+        VideoTarget::D3d11 { device: self.kit.device.as_raw(), texture }
     }
 
     fn present(&mut self) -> Result<(), GpuError> {
@@ -458,18 +476,18 @@ impl Gpu for D3d11Gpu {
             (desc.Usage, desc.BindFlags, desc.MiscFlags) = (D3D11_USAGE_STAGING, 0, 0);
             desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
             let mut copy = None;
-            self.device.CreateTexture2D(&desc, None, Some(&mut copy)).map_err(failed("reading a frame"))?;
+            self.kit.device.CreateTexture2D(&desc, None, Some(&mut copy)).map_err(failed("reading a frame"))?;
             let copy = made("reading a frame", copy)?;
-            self.context.CopyResource(&copy, source);
+            self.kit.context.CopyResource(&copy, source);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            self.context.Map(&copy, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).map_err(failed("reading a frame"))?;
+            self.kit.context.Map(&copy, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).map_err(failed("reading a frame"))?;
             for y in 0..h as usize {
                 let row = mapped.pData.cast::<u8>().add(y * mapped.RowPitch as usize);
                 for bgra in std::slice::from_raw_parts(row, w as usize * 4).chunks_exact(4) {
                     rgba.extend([bgra[2], bgra[1], bgra[0], bgra[3]]);
                 }
             }
-            self.context.Unmap(&copy, 0);
+            self.kit.context.Unmap(&copy, 0);
         }
         Ok(rgba)
     }

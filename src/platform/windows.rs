@@ -32,6 +32,12 @@ pub fn keep_display_awake(on: bool) {
     unsafe { SetThreadExecutionState(what) };
 }
 
+/// Where the program may keep what it can make again at any time. `None` if Windows does not say.
+pub fn cache_folder() -> Option<PathBuf> {
+    let local = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
+    local.is_absolute().then(|| local.join("RustMedia"))
+}
+
 /// How long ago this process was created. Zero if Windows does not say.
 pub fn process_age() -> Duration {
     let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);

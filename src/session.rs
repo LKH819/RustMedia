@@ -478,6 +478,11 @@ impl Session {
         Some(PlayerState { volume: self.volume, muted: self.muted, speed: self.speed, ..player.state() })
     }
 
+    /// Whether only what is shown first is read, and everything that is read ahead waits.
+    pub fn only_first(&mut self, on: bool) {
+        self.loader.only_first(on);
+    }
+
     /// Whether the screen has to stay on, because someone is watching without touching anything.
     pub fn keeps_awake(&self) -> bool {
         matches!(self.shown, Shown::Video { still: false }) && self.player_state().is_some_and(|state| state.playing)
