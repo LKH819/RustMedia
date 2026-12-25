@@ -1,0 +1,254 @@
+//! Where a picture is in the window: fitting, zooming, panning and turning.
+
+/// The largest zoom: one picture pixel as 32 screen pixels.
+const MAX_SCALE: f32 = 32.0;
+/// What one step of zooming multiplies the scale by.
+const STEP: f32 = 1.2;
+/// The smallest window a file opens in: the controls have to fit.
+const SMALLEST_WINDOW: (u32, u32) = (480, 320);
+
+/// The size of `image` made to fit in `room`, never larger than it is.
+pub fn fit_size(image: (u32, u32), room: (u32, u32)) -> (u32, u32) {
+    let scale = fit_scale(image, room);
+    let side = |side: u32| ((f64::from(side) * scale).round() as u32).max(1);
+    (side(image.0), side(image.1))
+}
+
+/// How much `image` has to shrink to fit in `room`, at most 1.
+fn fit_scale(image: (u32, u32), room: (u32, u32)) -> f64 {
+    let ratio = |image: u32, room: u32| f64::from(room.max(1)) / f64::from(image.max(1));
+    ratio(image.0, room.0).min(ratio(image.1, room.1)).min(1.0)
+}
+
+/// The size of the window for its first file: the file's own, at most 80% of the screen.
+pub fn initial_window_size(media: (u32, u32), monitor: (u32, u32)) -> (u32, u32) {
+    let part = |side: u32| side * 4 / 5;
+    let (w, h) = fit_size(media, (part(monitor.0), part(monitor.1)));
+    (w.max(SMALLEST_WINDOW.0), h.max(SMALLEST_WINDOW.1))
+}
+
+/// A picture's place in a window, in screen pixels.
+#[derive(Clone, Debug)]
+pub struct View {
+    image: (u32, u32),
+    window: (u32, u32),
+    /// Clockwise quarter turns, 0 to 3.
+    turns: i32,
+    /// `None` while the picture is fitted, so it stays fitted when the window changes.
+    zoomed: Option<f32>,
+    /// From the window's middle to the picture's.
+    offset: (f32, f32),
+}
+
+impl View {
+    /// A picture fitted into a window.
+    pub fn new(image: (u32, u32), window: (u32, u32)) -> View {
+        View { image, window, turns: 0, zoomed: None, offset: (0.0, 0.0) }
+    }
+
+    /// The picture's size as it is turned now.
+    fn turned(&self) -> (u32, u32) {
+        if self.turns % 2 == 0 { self.image } else { (self.image.1, self.image.0) }
+    }
+
+    /// The scale at which the whole picture is seen.
+    fn fitted(&self) -> f32 {
+        fit_scale(self.turned(), self.window) as f32
+    }
+
+    /// Whether the whole picture is fitted into the window.
+    pub fn is_fit(&self) -> bool {
+        self.zoomed.is_none()
+    }
+
+    /// Screen pixels for one picture pixel.
+    pub fn scale(&self) -> f32 {
+        self.zoomed.unwrap_or_else(|| self.fitted())
+    }
+
+    /// The box the unturned picture is fitted into, to decode it at just that size.
+    pub fn room(&self) -> (u32, u32) {
+        if self.turns % 2 == 0 { self.window } else { (self.window.1, self.window.0) }
+    }
+
+    /// Follows the window's size.
+    pub fn set_window(&mut self, window: (u32, u32)) {
+        self.window = window;
+        self.settle(self.zoomed);
+    }
+
+    /// Zooms by a number of steps, out when negative. The picture's point at `at` stays where it is.
+    pub fn zoom(&mut self, steps: f32, at: (f32, f32)) {
+        let old = self.scale();
+        let new = (old * STEP.powf(steps)).clamp(self.fitted(), MAX_SCALE);
+        // The distance from `at` to the picture's middle grows as the picture does.
+        let keep = |at: f32, window: u32, offset: f32| {
+            let at = at - window as f32 / 2.0;
+            at - (at - offset) * (new / old)
+        };
+        self.offset = (keep(at.0, self.window.0, self.offset.0), keep(at.1, self.window.1, self.offset.1));
+        self.settle(Some(new));
+    }
+
+    /// Shows the whole picture.
+    pub fn fit(&mut self) {
+        self.settle(None);
+    }
+
+    /// Shows one picture pixel as one screen pixel, from the picture's middle.
+    pub fn actual_size(&mut self) {
+        self.offset = (0.0, 0.0);
+        self.settle(Some(1.0));
+    }
+
+    /// Moves the picture by a distance on the screen, as far as it reaches beyond the window.
+    pub fn pan(&mut self, dx: f32, dy: f32) {
+        self.offset = (self.offset.0 + dx, self.offset.1 + dy);
+        self.settle(self.zoomed);
+    }
+
+    /// Turns the picture clockwise by quarter turns, around the window's middle.
+    pub fn rotate(&mut self, quarter_turns: i32) {
+        for _ in 0..quarter_turns.rem_euclid(4) {
+            self.turns = (self.turns + 1) % 4;
+            self.offset = (-self.offset.1, self.offset.0);
+        }
+        self.settle(self.zoomed);
+    }
+
+    /// Takes a scale, and brings the picture back to where it may be: centred on an axis it does not fill, with no gap at an
+    /// edge on one it does.
+    fn settle(&mut self, scale: Option<f32>) {
+        let fitted = self.fitted();
+        // (a hair above fitted is fitted: rounding must not leave a view that looks fitted and does not follow the window)
+        self.zoomed = scale.filter(|scale| *scale > fitted * 1.0001);
+        let (scale, turned) = (self.scale(), self.turned());
+        let hold = |offset: f32, image: u32, window: u32| {
+            let beyond = ((image as f32 * scale - window as f32) / 2.0).max(0.0);
+            offset.clamp(-beyond, beyond)
+        };
+        self.offset = (hold(self.offset.0, turned.0, self.window.0), hold(self.offset.1, turned.1, self.window.1));
+    }
+
+    /// Where the picture's own top left, top right, bottom right and bottom left corners are in the window.
+    pub fn corners(&self) -> [[f32; 2]; 4] {
+        let (turned, scale) = (self.turned(), self.scale());
+        let (w, h) = if self.is_fit() {
+            let (w, h) = fit_size(turned, self.window);
+            (w as f32, h as f32)
+        } else {
+            (turned.0 as f32 * scale, turned.1 as f32 * scale)
+        };
+        let mut x = (self.window.0 as f32 - w) / 2.0 + self.offset.0;
+        let mut y = (self.window.1 as f32 - h) / 2.0 + self.offset.1;
+        if self.is_fit() || scale == 1.0 {
+            // Picture pixels and screen pixels match one to one: half a pixel off would blur every one of them.
+            (x, y) = (x.floor(), y.floor());
+        }
+        let mut corners = [[x, y], [x + w, y], [x + w, y + h], [x, y + h]];
+        // After one clockwise turn the picture's top left corner is at the top right.
+        corners.rotate_left(self.turns as usize);
+        corners
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The picture point, 0 to 1 each way, at a place in the window. For unturned pictures.
+    fn point_at(view: &View, at: (f32, f32)) -> (f32, f32) {
+        let [a, _, c, _] = view.corners();
+        ((at.0 - a[0]) / (c[0] - a[0]), (at.1 - a[1]) / (c[1] - a[1]))
+    }
+
+    fn size(view: &View) -> (f32, f32) {
+        let corners = view.corners();
+        let span = |axis: usize| {
+            let values = corners.map(|corner| corner[axis]);
+            values.iter().copied().fold(f32::MIN, f32::max) - values.iter().copied().fold(f32::MAX, f32::min)
+        };
+        (span(0), span(1))
+    }
+
+    #[test]
+    fn the_first_window_has_the_files_size_within_the_screen() {
+        assert_eq!(initial_window_size((1000, 500), (1920, 1080)), (1000, 500));
+        assert_eq!(initial_window_size((6000, 4000), (1920, 1080)), (1296, 864));
+        assert_eq!(initial_window_size((16, 16), (1920, 1080)), (480, 320));
+    }
+
+    #[test]
+    fn a_picture_fits_and_is_never_enlarged_for_it() {
+        let view = View::new((4000, 2000), (1000, 1000));
+        assert_eq!(view.scale(), 0.25);
+        assert_eq!(view.corners(), [[0.0, 250.0], [1000.0, 250.0], [1000.0, 750.0], [0.0, 750.0]]);
+        assert_eq!(View::new((100, 100), (1000, 1000)).scale(), 1.0);
+    }
+
+    #[test]
+    fn the_point_under_the_mouse_stays() {
+        let mut view = View::new((4000, 4000), (1000, 1000));
+        view.zoom(5.0, (300.0, 600.0));
+        for steps in [3.0, -2.0, 0.5] {
+            let at = (420.0, 310.0);
+            let before = point_at(&view, at);
+            view.zoom(steps, at);
+            let after = point_at(&view, at);
+            let pixels = 4000.0 * view.scale();
+            let moved = ((after.0 - before.0) * pixels, (after.1 - before.1) * pixels);
+            assert!(moved.0.abs() < 0.01 && moved.1.abs() < 0.01, "{moved:?}");
+        }
+    }
+
+    #[test]
+    fn zoom_has_limits() {
+        let mut view = View::new((4000, 2000), (1000, 1000));
+        view.zoom(-50.0, (0.0, 0.0));
+        assert_eq!(view.scale(), 0.25);
+        assert!(view.is_fit());
+        view.zoom(500.0, (0.0, 0.0));
+        assert_eq!(view.scale(), 32.0);
+    }
+
+    #[test]
+    fn no_gap_opens_at_an_edge() {
+        let mut view = View::new((4000, 1000), (1000, 1000));
+        view.zoom(4.0, (500.0, 500.0)); // about 0.52: wider than the window, but not as high
+        view.pan(1e6, 1e6);
+        let [a, _, c, _] = view.corners();
+        assert_eq!(a[0], 0.0);
+        assert!((a[1] - (1000.0 - c[1])).abs() < 0.01, "not centred: {a:?} {c:?}");
+        view.pan(-1e6, 0.0);
+        assert!((view.corners()[2][0] - 1000.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn turning_swaps_the_sides_and_four_turns_are_none() {
+        let mut view = View::new((400, 200), (300, 300));
+        let start = view.corners();
+        view.rotate(1);
+        assert_eq!(size(&view), (150.0, 300.0));
+        assert_eq!(view.room(), (300, 300));
+        // the picture's top left corner is now at the top right
+        assert_eq!(view.corners()[0], [225.0, 0.0]);
+        view.rotate(-1);
+        assert_eq!(view.corners(), start);
+        view.zoom(4.0, (10.0, 20.0));
+        let zoomed = view.corners();
+        view.rotate(4);
+        assert_eq!(view.corners(), zoomed);
+    }
+
+    #[test]
+    fn a_fitted_picture_follows_the_window_and_a_zoomed_one_keeps_its_scale() {
+        let mut view = View::new((4000, 2000), (1000, 1000));
+        view.set_window((2000, 2000));
+        assert_eq!(view.scale(), 0.5);
+        view.actual_size();
+        view.set_window((1000, 1000));
+        assert_eq!(view.scale(), 1.0);
+        view.set_window((5000, 5000));
+        assert!(view.is_fit());
+    }
+}
