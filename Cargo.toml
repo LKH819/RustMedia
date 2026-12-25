@@ -14,8 +14,10 @@ name = "rustmedia"
 path = "src/main.rs"
 
 [dependencies]
+fast_image_resize = { version = "6.2", features = ["image"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp", "tiff", "ico"] }
 libloading = "0.9"
+moxcms = "0.9"
 notify = "9"
 raw-window-handle = "0.6"
 winit = "0.30.13"
@@ -29,6 +31,11 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
     "Win32_System_Console",
     "Win32_System_LibraryLoader",
     "Win32_System_SystemInformation",

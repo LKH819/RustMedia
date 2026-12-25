@@ -26,5 +26,6 @@ $flat = 'color=c=0xC86432:size=64x48:duration=1:rate=1'
 Invoke-Ffmpeg -f lavfi -i $flat '-frames:v' 1 -update 1 -pix_fmt yuvj444p '-q:v' 2 "$out\photo.jpg"
 foreach ($ext in 'png', 'bmp', 'tiff') { Invoke-Ffmpeg -f lavfi -i $flat '-frames:v' 1 -update 1 -pix_fmt rgb24 "$out\photo.$ext" }
 Invoke-Ffmpeg -f lavfi -i $flat '-frames:v' 1 -update 1 '-c:v' libwebp -lossless 1 "$out\photo.webp"
+Invoke-Ffmpeg -f lavfi -i $flat '-frames:v' 1 '-c:v' libaom-av1 -still-picture 1 -pix_fmt yuv444p "$out\photo.avif"
 Invoke-Ffmpeg -f lavfi -i 'testsrc=size=64x48:rate=10:duration=0.3' -loop 0 "$out\anim.gif"
 Get-ChildItem $out | Select-Object Name, Length

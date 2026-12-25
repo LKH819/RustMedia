@@ -1,10 +1,23 @@
 //! Windows' side of [`crate::platform`].
 
+use std::path::Path;
 use std::time::Duration;
 
-use windows::Win32::Foundation::FILETIME;
+use image::metadata::Orientation;
+use windows::Win32::Foundation::{
+    FILETIME, GENERIC_READ, WINCODEC_ERR_BADHEADER, WINCODEC_ERR_BADIMAGE, WINCODEC_ERR_COMPONENTINITIALIZEFAILURE,
+    WINCODEC_ERR_COMPONENTNOTFOUND, WINCODEC_ERR_UNKNOWNIMAGEFORMAT,
+};
+use windows::Win32::Graphics::Imaging::*;
+use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
 use windows::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
 use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+use windows::Win32::System::Variant::VT_UI2;
+use windows::core::{HSTRING, Interface, w};
+
+use crate::image::Picture;
+use crate::image::decode::{self, Fixes};
 
 /// How long ago this process was created. Zero if Windows does not say.
 pub fn process_age() -> Duration {
@@ -26,4 +39,130 @@ pub fn attach_console() {
     use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
     // SAFETY: no pointers. It fails when there is no terminal, which is fine.
     let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+}
+
+thread_local! {
+    /// Windows' image decoders, made on first use in each thread.
+    static IMAGING: windows::core::Result<IWICImagingFactory> = {
+        // SAFETY: no pointers. When the thread already uses COM the other way this fails, and the next call works all the same.
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+        }
+    };
+}
+
+/// An image opened by Windows' own decoders.
+struct SystemImage {
+    factory: IWICImagingFactory,
+    frame: IWICBitmapFrameDecode,
+    /// As stored.
+    size: (u32, u32),
+    orientation: Orientation,
+}
+
+/// Why Windows could not read an image, in words that help.
+fn explain(error: &windows::core::Error) -> String {
+    match error.code() {
+        WINCODEC_ERR_COMPONENTNOTFOUND | WINCODEC_ERR_COMPONENTINITIALIZEFAILURE => {
+            "Windows has no decoder for this image. HEIC and AVIF need \"HEIF Image Extensions\" from the Microsoft Store.".into()
+        }
+        WINCODEC_ERR_UNKNOWNIMAGEFORMAT | WINCODEC_ERR_BADHEADER | WINCODEC_ERR_BADIMAGE => {
+            "This is not an image, or it is damaged".into()
+        }
+        _ => error.message(),
+    }
+}
+
+impl SystemImage {
+    fn open(path: &Path) -> windows::core::Result<SystemImage> {
+        let factory = IMAGING.with(Clone::clone)?;
+        let name = HSTRING::from(path);
+        // SAFETY: the name and the locals the results are written to live through the calls.
+        unsafe {
+            let decoder = factory.CreateDecoderFromFilename(&name, None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?;
+            let frame = decoder.GetFrame(0)?;
+            let (mut width, mut height) = (0, 0);
+            frame.GetSize(&mut width, &mut height)?;
+            // (the HEIF decoder, which also reads AVIF, has already turned the picture)
+            let upright = decoder.GetContainerFormat()? == GUID_ContainerFormatHeif;
+            let orientation = if upright { None } else { orientation(&frame) };
+            Ok(SystemImage { factory, frame, size: (width, height), orientation: orientation.unwrap_or(Orientation::NoTransforms) })
+        }
+    }
+
+    /// The embedded colour profile.
+    fn profile(&self) -> Option<Vec<u8>> {
+        let mut count = 0;
+        // SAFETY: the slices and locals live through the calls, and the bindings pass the slices' lengths.
+        unsafe {
+            self.frame.GetColorContexts(&mut [], &mut count).ok()?;
+            let mut contexts = (0..count).map(|_| self.factory.CreateColorContext().map(Some)).collect::<Result<Vec<_>, _>>().ok()?;
+            self.frame.GetColorContexts(&mut contexts, &mut count).ok()?;
+            contexts.into_iter().flatten().find_map(|context| {
+                if context.GetType().ok()? != WICColorContextProfile {
+                    return None;
+                }
+                let mut length = 0;
+                // (asked with no room for the bytes it gives the length, together with an error)
+                let _ = context.GetProfileBytes(&mut [], &mut length);
+                let mut bytes = vec![0; length as usize];
+                context.GetProfileBytes(&mut bytes, &mut length).ok()?;
+                Some(bytes)
+            })
+        }
+    }
+
+    /// The pixels as stored, made `width` x `height`, as RGBA.
+    fn pixels(&self, (width, height): (u32, u32)) -> windows::core::Result<Vec<u8>> {
+        // SAFETY: the buffer has the size that the stride and height ask for, and lives through the call.
+        unsafe {
+            let mut source: IWICBitmapSource = self.frame.cast()?;
+            if (width, height) != self.size {
+                // Directly on the frame: a JPEG is then decoded at a half, a quarter or an eighth of its size.
+                let scaler = self.factory.CreateBitmapScaler()?;
+                scaler.Initialize(&source, width, height, WICBitmapInterpolationModeFant)?;
+                source = scaler.cast()?;
+            }
+            let converter = self.factory.CreateFormatConverter()?;
+            let format = &GUID_WICPixelFormat32bppRGBA;
+            converter.Initialize(&source, format, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
+            let stride = width * 4;
+            let mut pixels = vec![0; stride as usize * height as usize];
+            converter.CopyPixels(std::ptr::null(), stride, &mut pixels)?;
+            Ok(pixels)
+        }
+    }
+}
+
+/// How the camera was held.
+fn orientation(frame: &IWICBitmapFrameDecode) -> Option<Orientation> {
+    // SAFETY: the variant is a live local, its type is checked before its value is read, and it is cleared by its drop.
+    unsafe {
+        let mut value = PROPVARIANT::default();
+        frame.GetMetadataQueryReader().ok()?.GetMetadataByName(w!("System.Photo.Orientation"), &mut value).ok()?;
+        let inner = &value.Anonymous.Anonymous;
+        if inner.vt != VT_UI2 {
+            return None;
+        }
+        Orientation::from_exif(u8::try_from(inner.Anonymous.uiVal).ok()?)
+    }
+}
+
+/// Reads an image with Windows' own decoders: HEIC, AVIF and camera files, as far as their extensions are installed, and
+/// everything Windows itself knows. `fit` as in [`crate::image::decode()`].
+pub fn decode_with_system(path: &Path, fit: Option<(u32, u32)>) -> Result<Picture, String> {
+    let image = SystemImage::open(path).map_err(|e| explain(&e))?;
+    decode::check_size(image.size)?;
+    let fixes = Fixes { orientation: image.orientation, profile: image.profile() };
+    let (width, height) = decode::target_size(image.size, image.orientation, fit);
+    let pixels = image.pixels((width, height)).map_err(|e| explain(&e))?;
+    let pixels = image::RgbaImage::from_raw(width, height, pixels).ok_or("The image has an unexpected size")?;
+    Ok(decode::finish(pixels.into(), image.size, &fixes, fit))
+}
+
+/// The upright size, from the start of the file.
+pub fn dimensions_with_system(path: &Path) -> Option<(u32, u32)> {
+    let image = SystemImage::open(path).ok()?;
+    Some(decode::turned(image.size, image.orientation))
 }

@@ -176,14 +176,14 @@ impl Folder {
     }
 
     /// Moves to the next file. `None`, and no move, at the end.
-    pub fn next(&mut self) -> Option<PathBuf> {
+    pub fn go_next(&mut self) -> Option<PathBuf> {
         let [next, _] = self.neighbours();
         self.current.clone_from(next.as_ref()?);
         next
     }
 
     /// Moves to the previous file. `None`, and no move, at the start.
-    pub fn previous(&mut self) -> Option<PathBuf> {
+    pub fn go_previous(&mut self) -> Option<PathBuf> {
         let [_, previous] = self.neighbours();
         self.current.clone_from(previous.as_ref()?);
         previous
@@ -244,12 +244,12 @@ mod tests {
         wait_for(&mut folder, |_| true);
         assert_eq!(folder.position(), Some((2, 3)));
         assert_eq!(folder.neighbours().map(name), [Some("10.png".into()), Some("1.jpg".into())]);
-        assert_eq!(name(folder.next()), Some("10.png".into()));
-        assert_eq!(folder.next(), None);
+        assert_eq!(name(folder.go_next()), Some("10.png".into()));
+        assert_eq!(folder.go_next(), None);
         assert_eq!(folder.position(), Some((3, 3)));
-        assert_eq!(name(folder.previous()), Some("2.mp4".into()));
-        assert_eq!(name(folder.previous()), Some("1.jpg".into()));
-        assert_eq!(folder.previous(), None);
+        assert_eq!(name(folder.go_previous()), Some("2.mp4".into()));
+        assert_eq!(name(folder.go_previous()), Some("1.jpg".into()));
+        assert_eq!(folder.go_previous(), None);
     }
 
     #[test]
@@ -273,7 +273,7 @@ mod tests {
         wait_for(&mut folder, |f| f.position().is_none());
         assert_eq!(folder.current(), open);
         assert_eq!(folder.neighbours().map(name), [Some("3.jpg".into()), Some("1.jpg".into())]);
-        assert_eq!(name(folder.next()), Some("3.jpg".into()));
+        assert_eq!(name(folder.go_next()), Some("3.jpg".into()));
     }
 
     #[cfg(windows)]

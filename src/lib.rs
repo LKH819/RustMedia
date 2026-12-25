@@ -3,6 +3,7 @@
 pub mod app;
 pub mod folder;
 pub mod gpu;
+pub mod image;
 pub mod media;
 pub mod platform;
 pub mod timings;
