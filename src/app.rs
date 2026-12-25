@@ -17,8 +17,10 @@ use crate::actions::{Action, VOLUME_STEP, action_for_key};
 use crate::gpu::{self, Gpu, GpuError, TextureId, Vertex};
 use crate::image::Picture;
 use crate::media::MediaKind;
+use crate::overlay::Overlay;
 use crate::session::{Layer, SHOW_ANYWAY, Session, Shown};
 use crate::timings::{self, mark};
+use crate::ui::{AutoHide, TITLE_HEIGHT, UiModel};
 use crate::video::Player;
 use crate::view::{initial_window_size, part_of_screen};
 
@@ -57,7 +59,12 @@ pub struct Options {
 
 /// Wakes the window's thread when another thread has something for it.
 #[derive(Clone, Copy, Debug)]
-struct Wake;
+enum Wake {
+    /// A file, a picture or mpv has come further.
+    Update,
+    /// The controls look different now.
+    Redraw,
+}
 
 /// Opens the window and runs until it is closed.
 pub fn run(options: Options) -> Result<(), String> {
@@ -155,14 +162,24 @@ impl Canvas {
     }
 }
 
+/// What the left button went down on.
+#[derive(Clone, Copy, PartialEq)]
+enum Hold {
+    /// A button, a slider, a menu.
+    Control,
+    Title,
+    Picture,
+    /// The picture, which moves with the mouse now.
+    Panning,
+}
+
 /// What the mouse is doing.
 #[derive(Default)]
 struct Mouse {
-    at: PhysicalPosition<f64>,
-    /// Where the left button went down, until it goes up or the drag is the system's.
-    pressed: Option<PhysicalPosition<f64>>,
-    /// The press became a drag of the picture.
-    panning: bool,
+    /// `None` until it is known, and while it is outside.
+    at: Option<PhysicalPosition<f64>>,
+    /// What the left button holds since when it went down where, until it goes up or the drag is the system's.
+    pressed: Option<(Hold, PhysicalPosition<f64>)>,
     last_click: Option<(Instant, PhysicalPosition<f64>)>,
 }
 
@@ -178,6 +195,15 @@ struct App {
     session: Option<Session>,
     canvas: Option<Canvas>,
     window: Option<Window>,
+    /// The title bar and controls. Made when they first show, so that a first picture does not wait for them.
+    overlay: Option<Overlay>,
+    auto_hide: AutoHide,
+    /// How visible they were when last drawn.
+    opacity: f32,
+    /// When they have to be drawn again.
+    overlay_at: Option<Instant>,
+    /// What was asked for with them, to be done after drawing.
+    actions: Vec<Action>,
     modifiers: ModifiersState,
     mouse: Mouse,
     /// mpv has a frame that is not on screen yet.
@@ -201,6 +227,11 @@ impl App {
             session: None,
             canvas: None,
             window: None,
+            overlay: None,
+            auto_hide: AutoHide::default(),
+            opacity: 0.0,
+            overlay_at: None,
+            actions: Vec::new(),
             modifiers: ModifiersState::empty(),
             mouse: Mouse::default(),
             frame_due: false,
@@ -218,7 +249,7 @@ impl App {
         let screen = screen.map_or((1920, 1080), |size| (size.width, size.height));
         let proxy = self.proxy.clone();
         let wake = Arc::new(move || {
-            let _ = proxy.send_event(Wake);
+            let _ = proxy.send_event(Wake::Update);
         });
         let decode = Arc::new(|path: &std::path::Path, fit| {
             let picture = crate::image::decode(path, fit);
@@ -351,6 +382,7 @@ impl App {
             player.detach();
         }
         self.canvas = None; // (a window can have one surface at a time)
+        self.overlay = None; // (its fonts were on the old device)
         let canvas = self.canvas.insert(Canvas::new(window)?);
         if let Some(player) = player {
             player.attach(&canvas.gpu.video_target()).map_err(GpuError::Other)?;
@@ -371,12 +403,13 @@ impl App {
         if let Some(layer) = &layer {
             canvas.draw(layer)?;
         }
-        let mut player = session.player().filter(|_| video);
-        if let Some(player) = &mut player {
+        if let Some(player) = session.player().filter(|_| video) {
             player.render(&canvas.gpu.video_target()).map_err(GpuError::Other)?;
         }
+        self.draw_overlay((size.width, size.height))?;
+        let (Some(canvas), Some(session)) = (&mut self.canvas, &mut self.session) else { return Ok(()) };
         canvas.gpu.present()?;
-        if let Some(player) = player {
+        if let Some(player) = session.player().filter(|_| video) {
             player.swapped();
             if std::mem::take(&mut self.frame_due) {
                 self.pace.count();
@@ -393,6 +426,49 @@ impl App {
         Ok(())
     }
 
+    /// Draws the title bar, the controls and messages into the frame, if any of them shows now.
+    fn draw_overlay(&mut self, size: (u32, u32)) -> Result<(), GpuError> {
+        let (Some(window), Some(canvas), Some(session)) = (&self.window, &mut self.canvas, &self.session) else { return Ok(()) };
+        let now = Instant::now();
+        let on_control = self.overlay.as_ref().is_some_and(|overlay| {
+            overlay.menu_open() || self.mouse.at.is_some_and(|at| self.opacity > 0.0 && overlay.is_at(at.x as f32, at.y as f32))
+        });
+        let held = on_control || self.mouse.pressed.is_some_and(|(hold, _)| hold == Hold::Control);
+        self.opacity = self.auto_hide.opacity(now, held);
+        self.overlay_at = self.auto_hide.next_change(now).filter(|_| !held);
+        let fullscreen = window.fullscreen().is_some();
+        window.set_cursor_visible(!fullscreen || self.opacity > 0.0);
+
+        let (name, video) = (session.name(), session.player_state());
+        let model = UiModel {
+            name: &name,
+            position: session.position(),
+            image: if let Shown::Image(image) = session.shown() { Some((image.size(), image.view.scale())) } else { None },
+            video: video.as_ref(),
+            // (while the next file opens, the name is that file's already)
+            error: if let (Shown::Error(reason), None) = (session.shown(), session.opening_since()) { Some(reason) } else { None },
+            fullscreen,
+            opacity: self.opacity,
+        };
+        if model.opacity == 0.0 && model.error.is_none() && !model.name.is_empty() {
+            return Ok(());
+        }
+        let proxy = &self.proxy;
+        let overlay = self.overlay.get_or_insert_with(|| {
+            let proxy = proxy.clone();
+            Overlay::new(Arc::new(move || {
+                let _ = proxy.send_event(Wake::Redraw);
+            }))
+        });
+        overlay.set_scale(window.scale_factor() as f32);
+        let (actions, again) = overlay.draw(&mut *canvas.gpu, size, &model)?;
+        self.actions.extend(actions);
+        if let Some(again) = now.checked_add(again).filter(|_| again < Duration::from_secs(60)) {
+            self.overlay_at = Some(self.overlay_at.map_or(again, |at| at.min(again)));
+        }
+        Ok(())
+    }
+
     fn act(&mut self, event_loop: &ActiveEventLoop, action: Action) {
         let (Some(window), Some(session)) = (&self.window, &mut self.session) else { return };
         if session.act(action, Instant::now()) {
@@ -401,7 +477,12 @@ impl App {
             self.update();
             return;
         }
+        let menu = self.overlay.as_ref().filter(|overlay| overlay.menu_open());
         match action {
+            Action::Back if menu.is_some() => {
+                menu.inspect(|overlay| overlay.close_menus());
+                window.request_redraw();
+            }
             Action::Back if window.fullscreen().is_none() => event_loop.exit(),
             Action::Close => event_loop.exit(),
             Action::Back | Action::ToggleFullscreen => {
@@ -434,22 +515,33 @@ impl App {
     }
 
     fn mouse_moved(&mut self, at: PhysicalPosition<f64>) {
-        let before = std::mem::replace(&mut self.mouse.at, at);
         let edge = self.edge_at(at);
         let (Some(window), Some(session)) = (&self.window, &mut self.session) else { return };
-        let Some(pressed) = self.mouse.pressed else {
+        let Some(before) = self.mouse.at.replace(at) else {
+            // The mouse came in, or the window appeared below it. That alone is no reason to cover the picture.
+            return;
+        };
+        if at == before {
+            return; // (Windows says so now and then)
+        }
+        self.auto_hide.moved(Instant::now());
+        window.request_redraw();
+        if let Some(overlay) = &mut self.overlay {
+            overlay.pointer_moved(at.x as f32, at.y as f32);
+        }
+        let Some((hold, pressed)) = self.mouse.pressed else {
             window.set_cursor(edge.map_or(CursorIcon::Default, CursorIcon::from));
             return;
         };
-        if self.mouse.panning {
-            session.pan((at.x - before.x) as f32, (at.y - before.y) as f32);
-            window.request_redraw();
-        } else if apart(at, pressed, DRAG_FROM, window.scale_factor()) {
-            if matches!(session.shown(), Shown::Image(image) if !image.view.is_fit()) {
-                self.mouse.panning = true;
+        match hold {
+            Hold::Control => {}
+            Hold::Panning => session.pan((at.x - before.x) as f32, (at.y - before.y) as f32),
+            Hold::Title | Hold::Picture if !apart(at, pressed, DRAG_FROM, window.scale_factor()) => {}
+            Hold::Picture if matches!(session.shown(), Shown::Image(image) if !image.view.is_fit()) => {
+                self.mouse.pressed = Some((Hold::Panning, pressed));
                 session.pan((at.x - pressed.x) as f32, (at.y - pressed.y) as f32);
-                window.request_redraw();
-            } else {
+            }
+            Hold::Title | Hold::Picture => {
                 // There is nothing to pan, so the window moves. From here on the drag is the system's.
                 self.mouse.pressed = None;
                 let _ = window.drag_window();
@@ -457,29 +549,59 @@ impl App {
         }
     }
 
+    /// Gives a press or release to the controls, and draws them at once: a press and its release have to be seen apart.
+    fn press_control(&mut self, at: PhysicalPosition<f64>, pressed: bool) {
+        if let Some(overlay) = &mut self.overlay {
+            overlay.button(at.x as f32, at.y as f32, pressed);
+        }
+        self.redraw();
+    }
+
     fn mouse_button(&mut self, event_loop: &ActiveEventLoop, state: ElementState) {
-        let at = self.mouse.at;
+        let Some(at) = self.mouse.at else { return };
+        let Some(scale) = self.window.as_ref().map(Window::scale_factor) else { return };
+        // (what a click did shows on the controls)
+        self.auto_hide.moved(Instant::now());
         if state == ElementState::Pressed {
-            match (self.edge_at(at), &self.window) {
-                (Some(edge), Some(window)) => drop(window.drag_resize_window(edge)),
-                _ => self.mouse.pressed = Some(at),
+            if let (Some(edge), Some(window)) = (self.edge_at(at), &self.window) {
+                let _ = window.drag_resize_window(edge);
+                return;
+            }
+            let shown = self.overlay.as_ref().filter(|_| self.opacity > 0.0);
+            // (an open menu takes the click beside it too, which closes it)
+            let hold = if shown.is_some_and(|overlay| overlay.menu_open() || overlay.is_at(at.x as f32, at.y as f32)) {
+                Hold::Control
+            } else if shown.is_some() && at.y < f64::from(TITLE_HEIGHT) * scale {
+                Hold::Title
+            } else {
+                Hold::Picture
+            };
+            self.mouse.pressed = Some((hold, at));
+            if hold == Hold::Control {
+                self.mouse.last_click = None;
+                self.press_control(at, true);
             }
             return;
         }
-        let clicked = self.mouse.pressed.take().is_some() && !std::mem::take(&mut self.mouse.panning);
-        let (true, Some(window), Some(session)) = (clicked, &self.window, &self.session) else { return };
-        let (now, scale) = (Instant::now(), window.scale_factor());
-        let video = session.kind() == MediaKind::Video;
+        let Some((hold, _)) = self.mouse.pressed.take() else { return };
+        if hold == Hold::Control {
+            self.press_control(at, false);
+            return;
+        }
+        if hold == Hold::Panning {
+            return;
+        }
+        let now = Instant::now();
         let double = self.mouse.last_click.take().is_some_and(|(then, there)| now - then < DOUBLE_CLICK && !apart(at, there, DRAG_FROM, scale));
         if !double {
             self.mouse.last_click = Some((now, at));
         }
         // At once, without waiting for a second click: that one plays or pauses back.
-        if video {
+        if hold == Hold::Picture && self.session.as_ref().is_some_and(|session| session.kind() == MediaKind::Video) {
             self.act(event_loop, Action::TogglePlay);
         }
         if double {
-            self.act(event_loop, Action::ToggleFullscreen);
+            self.act(event_loop, if hold == Hold::Title { Action::ToggleMaximize } else { Action::ToggleFullscreen });
         }
     }
 
@@ -490,15 +612,24 @@ impl App {
             // (a touchpad: this many points are about one notch)
             MouseScrollDelta::PixelDelta(by) => (by.y / (50.0 * window.scale_factor())) as f32,
         };
+        if let Some(overlay) = self.overlay.as_mut().filter(|overlay| overlay.menu_open()) {
+            overlay.wheel(steps);
+            window.request_redraw();
+            return;
+        }
         let action = match session.kind() {
             MediaKind::Video => Action::VolumeBy(f64::from(steps) * VOLUME_STEP),
-            MediaKind::Image => Action::Zoom { steps, at: Some((self.mouse.at.x as f32, self.mouse.at.y as f32)) },
+            MediaKind::Image => Action::Zoom { steps, at: self.mouse.at.map(|at| (at.x as f32, at.y as f32)) },
         };
+        self.auto_hide.moved(Instant::now());
         self.act(event_loop, action);
     }
 
-    /// Stops the app when something it cannot do without failed.
-    fn check(&mut self, event_loop: &ActiveEventLoop) {
+    /// Does what the controls asked for while they were drawn, and stops the app when something it cannot do without failed.
+    fn finish(&mut self, event_loop: &ActiveEventLoop) {
+        for action in std::mem::take(&mut self.actions) {
+            self.act(event_loop, action);
+        }
         if self.failed.is_some() {
             event_loop.exit();
         }
@@ -518,7 +649,7 @@ impl ApplicationHandler<Wake> for App {
             if let Err(message) = self.start(event_loop) {
                 self.failed = Some(message);
             }
-            self.check(event_loop);
+            self.finish(event_loop);
         }
     }
 
@@ -538,7 +669,7 @@ impl ApplicationHandler<Wake> for App {
             }
         }
         let Some(session) = &mut self.session else { return };
-        let tick = session.tick(now);
+        let tick = session.tick(now) | self.overlay_at.take_if(|at| now >= *at).is_some();
         if session.opening_since().is_some_and(|since| now >= since + SHOW_ANYWAY) {
             // It takes long. The window shows that the program is there.
             self.appear(None);
@@ -546,12 +677,15 @@ impl ApplicationHandler<Wake> for App {
         } else if tick {
             self.redraw();
         }
-        self.check(event_loop);
+        self.finish(event_loop);
     }
 
-    fn user_event(&mut self, event_loop: &ActiveEventLoop, _: Wake) {
-        self.update();
-        self.check(event_loop);
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, wake: Wake) {
+        match wake {
+            Wake::Update => self.update(),
+            Wake::Redraw => self.redraw(),
+        }
+        self.finish(event_loop);
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
@@ -572,7 +706,19 @@ impl ApplicationHandler<Wake> for App {
                 if event.repeat && !(steady || browses && session.opening_since().is_none()) {
                     return;
                 }
+                // (what a key did to a video shows on the controls)
+                if session.kind() == MediaKind::Video && !browses && action != Action::ToggleFullscreen {
+                    self.auto_hide.moved(Instant::now());
+                }
                 self.act(event_loop, action);
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.mouse.at = None;
+                self.auto_hide.left(Instant::now());
+                if let (Some(overlay), Some(window)) = (&mut self.overlay, &self.window) {
+                    overlay.pointer_left();
+                    window.request_redraw();
+                }
             }
             WindowEvent::CursorMoved { position, .. } => self.mouse_moved(position),
             WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => self.mouse_button(event_loop, state),
@@ -592,7 +738,7 @@ impl ApplicationHandler<Wake> for App {
             }
             _ => {}
         }
-        self.check(event_loop);
+        self.finish(event_loop);
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
@@ -600,7 +746,7 @@ impl ApplicationHandler<Wake> for App {
         let session = self.session.as_ref();
         // (a file that is still opening is looked at once more when its time is up, then only when a thread reports something)
         let show_anyway = session.and_then(Session::opening_since).map(|since| since + SHOW_ANYWAY).filter(|at| *at > now);
-        let next = [self.then_at, show_anyway, session.and_then(Session::next_tick)].into_iter().flatten().min();
+        let next = [self.then_at, show_anyway, self.overlay_at, session.and_then(Session::next_tick)].into_iter().flatten().min();
         event_loop.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 

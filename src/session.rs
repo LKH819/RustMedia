@@ -567,7 +567,7 @@ mod tests {
         session.open(&dir.path().join("1.jpg"), Instant::now());
         wait_for(&mut session, "error", |s| matches!(s.shown, Shown::Error(_)));
         let Shown::Error(reason) = &session.shown else { unreachable!() };
-        assert!(reason.contains("not an image") || reason.contains("damaged") || reason.contains("no decoder"), "{reason}");
+        assert!(reason.contains("not an image"), "{reason}");
         act(&mut session, Action::Next);
         wait_for(&mut session, "next image", image_named("2.jpg"));
     }

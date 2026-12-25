@@ -1,0 +1,459 @@
+//! The title bar, the controls and the messages, drawn with `egui`. They only say what was asked for: see [`draw`].
+
+use std::time::{Duration, Instant};
+
+use egui::{Align2, Area, Color32, Context, FontId, Id, Order, Pos2, Rect, Response, Role, Sense, Stroke, Ui, Vec2, WidgetInfo, pos2, vec2};
+
+use crate::actions::Action;
+use crate::video::{PlayerState, Track};
+
+/// The title bar's height, in points.
+pub const TITLE_HEIGHT: f32 = 36.0;
+/// The height of the controls at the bottom.
+const CONTROLS_HEIGHT: f32 = 76.0;
+/// The title bar and controls stay this long after the mouse stopped.
+const STAY: Duration = Duration::from_millis(1500);
+/// Then they fade for this long.
+const FADE: Duration = Duration::from_millis(200);
+
+/// Behind the title bar and the controls: they have to be readable on any picture.
+const SHADE: Color32 = Color32::from_black_alpha(175);
+const TEXT: Color32 = Color32::from_gray(235);
+const DIM: Color32 = Color32::from_gray(170);
+const ACCENT: Color32 = Color32::from_rgb(90, 170, 255);
+
+/// What there is to say about the open file.
+pub struct UiModel<'a> {
+    pub name: &'a str,
+    /// Its number in the folder, from 1, and how many there are.
+    pub position: Option<(usize, usize)>,
+    /// An image's size, and how many screen pixels one of its pixels takes.
+    pub image: Option<((u32, u32), f32)>,
+    pub video: Option<&'a PlayerState>,
+    pub error: Option<&'a str>,
+    /// There is no window's edge or title to use, but a whole screen.
+    pub fullscreen: bool,
+    /// Of the title bar and controls. Messages always show.
+    pub opacity: f32,
+}
+
+/// When the title bar and controls show.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AutoHide {
+    moved: Option<Instant>,
+}
+
+impl AutoHide {
+    /// The mouse moved, or something else happened that the controls should show.
+    pub fn moved(&mut self, now: Instant) {
+        self.moved = Some(now);
+    }
+
+    /// The mouse left the window: they go now.
+    pub fn left(&mut self, now: Instant) {
+        self.moved = self.moved.map(|moved| moved.min(now.checked_sub(STAY).unwrap_or(moved)));
+    }
+
+    /// From 0 to 1. `held`: they are in use, so they stay.
+    pub fn opacity(&self, now: Instant, held: bool) -> f32 {
+        let Some(moved) = self.moved else { return if held { 1.0 } else { 0.0 } };
+        let faded = now.saturating_duration_since(moved).saturating_sub(STAY);
+        if held { 1.0 } else { 1.0 - (faded.as_secs_f32() / FADE.as_secs_f32()).min(1.0) }
+    }
+
+    /// When the opacity changes next. `None` once nothing more will happen by itself.
+    pub fn next_change(&self, now: Instant) -> Option<Instant> {
+        let fade = self.moved? + STAY;
+        if now < fade {
+            Some(fade)
+        } else {
+            (now < fade + FADE).then_some(now)
+        }
+    }
+}
+
+/// A time as people write it: 0:00, 12:04, 1:02:05.
+pub fn format_time(seconds: f64) -> String {
+    // (what is not a number becomes 0)
+    let seconds = seconds.max(0.0) as u64;
+    let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    if hours > 0 { format!("{hours}:{minutes:02}:{seconds:02}") } else { format!("{minutes}:{seconds:02}") }
+}
+
+/// Draws everything, and returns what was asked for with the mouse.
+pub fn draw(ctx: &Context, model: &UiModel) -> Vec<Action> {
+    let mut actions = Vec::new();
+    let screen = ctx.content_rect();
+    if let Some(error) = model.error {
+        message(ctx, screen, model.name, error);
+    } else if model.name.is_empty() {
+        message(ctx, screen, "RustMedia", "Drop an image or a video here to open it");
+    }
+    if model.opacity > 0.0 {
+        title_bar(ctx, screen, model, &mut actions);
+        if let Some(video) = model.video {
+            controls(ctx, screen, model, video, &mut actions);
+        }
+    }
+    actions
+}
+
+/// A headline with an explanation below it, in the middle of the window.
+fn message(ctx: &Context, screen: Rect, headline: &str, text: &str) {
+    Area::new(Id::unique("message")).order(Order::Middle).interactable(false).fixed_pos(screen.min).show(ctx, |ui| {
+        let width = (screen.width() - 48.0).clamp(100.0, 640.0);
+        let layout = |size: f32, text: &str, color| {
+            let mut job = egui::text::LayoutJob::simple(text.to_owned(), FontId::proportional(size), color, width);
+            job.halign = egui::Align::Center;
+            // (a name without spaces has to break somewhere too)
+            job.wrap.break_anywhere = !text.contains(' ');
+            ui.painter().layout_job(job)
+        };
+        let (headline, text) = (layout(18.0, headline, TEXT), layout(14.0, text, DIM));
+        let top = screen.center().y - (headline.size().y + 10.0 + text.size().y) / 2.0;
+        let below = top + headline.size().y + 10.0;
+        ui.painter().galley(pos2(screen.center().x, top), headline, TEXT);
+        ui.painter().galley(pos2(screen.center().x, below), text, DIM);
+    });
+}
+
+fn title_bar(ctx: &Context, screen: Rect, model: &UiModel, actions: &mut Vec<Action>) {
+    // Not interactable: between the buttons, a press goes through to the window, which moves with it.
+    let bar = Rect::from_min_size(screen.min, vec2(screen.width(), TITLE_HEIGHT));
+    let buttons = Rect::from_min_max(pos2(bar.right() - 3.0 * 46.0, bar.top()), bar.max);
+    Area::new(Id::unique("title")).order(Order::Middle).interactable(false).fixed_pos(bar.min).show(ctx, |ui| {
+        ui.set_opacity(model.opacity);
+        let painter = ui.painter();
+        painter.rect_filled(bar, 0.0, SHADE);
+        let about = details(model);
+        let about = painter.layout_no_wrap(about, FontId::proportional(13.0), DIM);
+        let room = (buttons.left() - 12.0 - about.size().x - 16.0 - bar.left() - 12.0).max(40.0);
+        let mut name = egui::text::LayoutJob::simple_singleline(model.name.to_owned(), FontId::proportional(14.0), TEXT);
+        name.wrap = egui::text::TextWrapping::truncate_at_width(room);
+        let name = painter.layout_job(name);
+        let middle = |height: f32| bar.center().y - height / 2.0;
+        let after = bar.left() + 12.0 + name.size().x + 16.0;
+        painter.galley(pos2(bar.left() + 12.0, middle(name.size().y)), name, TEXT);
+        if after + about.size().x < buttons.left() {
+            painter.galley(pos2(after, middle(about.size().y)), about, DIM);
+        }
+    });
+    Area::new(Id::unique("window buttons")).order(Order::Foreground).fixed_pos(buttons.min).show(ctx, |ui| {
+        ui.set_opacity(model.opacity);
+        ui.spacing_mut().item_spacing = Vec2::ZERO;
+        ui.horizontal(|ui| {
+            let size = vec2(46.0, TITLE_HEIGHT);
+            if icon(ui, "Minimize", size, dash) {
+                actions.push(Action::Minimize);
+            }
+            if model.fullscreen {
+                if icon(ui, "Leave fullscreen", size, arrows(false)) {
+                    actions.push(Action::ToggleFullscreen);
+                }
+            } else if icon(ui, "Maximize", size, |ui, r, stroke| _ = ui.painter().rect_stroke(r, 0.0, stroke, egui::StrokeKind::Middle)) {
+                actions.push(Action::ToggleMaximize);
+            }
+            let cross = |ui: &Ui, r: Rect, stroke| {
+                ui.painter().line_segment([r.left_top(), r.right_bottom()], stroke);
+                ui.painter().line_segment([r.right_top(), r.left_bottom()], stroke);
+            };
+            if icon(ui, "Close", size, cross) {
+                actions.push(Action::Close);
+            }
+        });
+    });
+}
+
+/// What stands beside the name: 6000 x 4000, 38%, 12 / 340.
+fn details(model: &UiModel) -> String {
+    let mut parts = Vec::new();
+    if let Some(((w, h), scale)) = model.image {
+        parts.push(format!("{w} x {h}"));
+        parts.push(format!("{:.0}%", scale * 100.0));
+    }
+    if let Some((number, count)) = model.position {
+        parts.push(format!("{number} / {count}"));
+    }
+    parts.join("   ")
+}
+
+fn controls(ctx: &Context, screen: Rect, model: &UiModel, video: &PlayerState, actions: &mut Vec<Action>) {
+    let bar = Rect::from_min_max(pos2(screen.left(), screen.bottom() - CONTROLS_HEIGHT), screen.max);
+    // (egui moves an area up whose size it does not know yet. This one's is known, and the picture above it has to stay free)
+    let area = Area::new(Id::unique("controls")).order(Order::Foreground).fixed_pos(bar.min).constrain(false).default_size(bar.size());
+    area.show(ctx, |ui| {
+        ui.set_opacity(model.opacity);
+        // The whole bar is the controls': a click beside a button does not pause.
+        ui.allocate_rect(bar, Sense::click_and_drag());
+        ui.painter().rect_filled(bar, 0.0, SHADE);
+        ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
+
+        let row = |top: f32| Rect::from_min_size(pos2(bar.left() + 8.0, bar.top() + top), vec2(bar.width() - 16.0, 34.0));
+        let builder = |rect| egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center));
+        ui.scope_builder(builder(row(4.0)), |ui| timeline(ui, video, actions));
+        ui.scope_builder(builder(row(38.0)), |ui| {
+            volume(ui, video, actions);
+            ui.add_space(8.0);
+            speed(ui, video, actions);
+            ui.add_space(8.0);
+            let audio = |track: Option<i64>| track.map(Action::SelectAudio);
+            tracks(ui, "Audio", &video.audio, false, audio, actions);
+            tracks(ui, "Subtitles", &video.subtitles, true, |track| Some(Action::SelectSubtitle(track)), actions);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let name = if model.fullscreen { "Leave fullscreen" } else { "Fullscreen" };
+                if icon(ui, name, vec2(34.0, 34.0), arrows(!model.fullscreen)) {
+                    actions.push(Action::ToggleFullscreen);
+                }
+            });
+        });
+    });
+}
+
+fn timeline(ui: &mut Ui, video: &PlayerState, actions: &mut Vec<Action>) {
+    let (name, playing) = if video.playing { ("Pause", true) } else { ("Play", false) };
+    let paint = |ui: &Ui, r: Rect, stroke: Stroke| {
+        if playing {
+            let half = vec2(r.width() * 0.32, r.height());
+            ui.painter().rect_filled(Rect::from_min_size(r.min, half), 1.0, stroke.color);
+            ui.painter().rect_filled(Rect::from_min_size(pos2(r.right() - half.x, r.top()), half), 1.0, stroke.color);
+        } else {
+            let corners = vec![r.left_top(), pos2(r.right(), r.center().y), r.left_bottom()];
+            ui.painter().add(egui::Shape::convex_polygon(corners, stroke.color, Stroke::NONE));
+        }
+    };
+    if icon(ui, name, vec2(34.0, 34.0), paint) {
+        actions.push(Action::TogglePlay);
+    }
+    let times = format!("{} / {}", format_time(video.position), format_time(video.duration));
+    let times = ui.painter().layout_no_wrap(times, FontId::proportional(13.0), TEXT);
+    let width = (ui.available_width() - times.size().x - 20.0).max(40.0);
+    let done = if video.duration > 0.0 { (video.position / video.duration) as f32 } else { 0.0 };
+    let (response, wanted) = slider(ui, "Timeline", width, done);
+    // While it is dragged, key frames are close enough and quick. Where it is let go, the exact frame counts.
+    if let Some(wanted) = wanted.filter(|_| video.duration > 0.0) {
+        let exact = response.drag_stopped() || response.clicked();
+        actions.push(Action::SeekTo { seconds: f64::from(wanted) * video.duration, exact });
+    }
+    let (rect, _) = ui.allocate_exact_size(vec2(times.size().x + 12.0, 34.0), Sense::hover());
+    let at = Align2::RIGHT_CENTER.align_size_within_rect(times.size(), rect).min;
+    ui.painter().galley(at, times, TEXT);
+}
+
+fn volume(ui: &mut Ui, video: &PlayerState, actions: &mut Vec<Action>) {
+    let silent = video.muted || video.volume <= 0.0;
+    let speaker = |ui: &Ui, r: Rect, stroke: Stroke| {
+        let at = |x: f32, y: f32| pos2(r.left() + x * r.width(), r.top() + y * r.height());
+        let painter = ui.painter();
+        painter.rect_filled(Rect::from_min_max(at(0.0, 0.32), at(0.25, 0.68)), 0.0, stroke.color);
+        painter.add(egui::Shape::convex_polygon(vec![at(0.2, 0.32), at(0.52, 0.05), at(0.52, 0.95), at(0.2, 0.68)], stroke.color, Stroke::NONE));
+        if silent {
+            painter.line_segment([at(0.68, 0.32), at(1.0, 0.68)], stroke);
+            painter.line_segment([at(1.0, 0.32), at(0.68, 0.68)], stroke);
+        } else {
+            painter.line_segment([at(0.7, 0.35), at(0.7, 0.65)], stroke);
+            painter.line_segment([at(0.92, 0.2), at(0.92, 0.8)], stroke);
+        }
+    };
+    if icon(ui, if video.muted { "Unmute" } else { "Mute" }, vec2(34.0, 34.0), speaker) {
+        actions.push(Action::ToggleMute);
+    }
+    let (_, wanted) = slider(ui, "Volume", 72.0, if video.muted { 0.0 } else { (video.volume / 100.0) as f32 });
+    if let Some(wanted) = wanted {
+        // (who moves it wants to hear something)
+        if video.muted {
+            actions.push(Action::ToggleMute);
+        }
+        actions.push(Action::SetVolume(f64::from(wanted) * 100.0));
+    }
+}
+
+fn speed(ui: &mut Ui, video: &PlayerState, actions: &mut Vec<Action>) {
+    let size = vec2(24.0, 34.0);
+    if icon(ui, "Slower", size, dash) {
+        actions.push(Action::Slower);
+    }
+    let (rect, response) = ui.allocate_exact_size(vec2(40.0, 34.0), Sense::hover());
+    let text = format!("{}x", video.speed);
+    ui.painter().text(rect.center(), Align2::CENTER_CENTER, &text, FontId::proportional(13.0), TEXT);
+    response.widget_info(|| WidgetInfo::labeled(Role::Label, true, format!("Speed {text}")));
+    let plus = |ui: &Ui, r: Rect, stroke| {
+        ui.painter().hline(r.x_range(), r.center().y, stroke);
+        ui.painter().vline(r.center().x, r.y_range(), stroke);
+    };
+    if icon(ui, "Faster", size, plus) {
+        actions.push(Action::Faster);
+    }
+}
+
+/// A menu with a file's tracks. `off`: none is a choice too.
+fn tracks(ui: &mut Ui, name: &str, tracks: &[Track], off: bool, action: impl Fn(Option<i64>) -> Option<Action>, actions: &mut Vec<Action>) {
+    ui.add_enabled_ui(!tracks.is_empty(), |ui| {
+        ui.menu_button(egui::RichText::new(name).size(13.0), |ui| {
+            egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                let none = off.then_some((None, "Off", !tracks.iter().any(|track| track.selected)));
+                let all = tracks.iter().map(|track| (Some(track.id), track.title.as_str(), track.selected));
+                for (id, title, selected) in none.into_iter().chain(all) {
+                    if ui.selectable_label(selected, title).clicked() {
+                        actions.extend(action(id));
+                        ui.close();
+                    }
+                }
+            });
+        });
+    });
+}
+
+/// A button with a drawing on it, which gets the place and the line to draw with. True when it was clicked.
+fn icon(ui: &mut Ui, name: &str, size: Vec2, paint: impl FnOnce(&Ui, Rect, Stroke)) -> bool {
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
+    if response.hovered() {
+        let color = if name == "Close" { Color32::from_rgb(200, 40, 40) } else { Color32::from_white_alpha(30) };
+        ui.painter().rect_filled(rect, 0.0, color);
+    }
+    let side = if size.x < 30.0 { 9.0 } else { 12.0 };
+    paint(ui, Rect::from_center_size(rect.center(), Vec2::splat(side)), Stroke::new(1.5, TEXT));
+    response.clicked()
+}
+
+/// A horizontal line, for an icon.
+fn dash(ui: &Ui, r: Rect, stroke: Stroke) {
+    ui.painter().hline(r.x_range(), r.center().y, stroke);
+}
+
+/// Two arrows on a diagonal: apart to fill the screen, or together to leave it.
+fn arrows(apart: bool) -> impl Fn(&Ui, Rect, Stroke) {
+    move |ui, r, stroke| {
+        for (corner, sign) in [(r.right_top(), vec2(-1.0, 1.0)), (r.left_bottom(), vec2(1.0, -1.0))] {
+            let inner = corner + sign * 4.5;
+            let (tip, back) = if apart { (corner, sign) } else { (inner, -sign) };
+            ui.painter().line_segment([corner, inner], stroke);
+            ui.painter().line_segment([tip, tip + vec2(back.x * 4.0, 0.0)], stroke);
+            ui.painter().line_segment([tip, tip + vec2(0.0, back.y * 4.0)], stroke);
+        }
+    }
+}
+
+/// A line with a knob, from 0 to 1. Returns where it was put, while the mouse has it.
+fn slider(ui: &mut Ui, name: &str, width: f32, value: f32) -> (Response, Option<f32>) {
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 34.0), Sense::click_and_drag());
+    let line = Rect::from_center_size(rect.center(), vec2(width - 12.0, 4.0));
+    let at = |pointer: Pos2| ((pointer.x - line.left()) / line.width()).clamp(0.0, 1.0);
+    let used = response.is_pointer_button_down_on() || response.drag_stopped() || response.clicked();
+    let wanted = response.interact_pointer_pos().filter(|_| used).map(at);
+    // (it shows where the mouse has it, not where the video has got to)
+    let shown = wanted.unwrap_or(value).clamp(0.0, 1.0);
+    response.widget_info(|| WidgetInfo::slider(true, f64::from(shown), name));
+    let knob = pos2(line.left() + shown * line.width(), line.center().y);
+    let painter = ui.painter();
+    painter.rect_filled(line, 2.0, Color32::from_white_alpha(70));
+    painter.rect_filled(Rect::from_min_max(line.min, pos2(knob.x, line.bottom())), 2.0, ACCENT);
+    painter.circle_filled(knob, if response.hovered() || used { 7.0 } else { 5.5 }, TEXT);
+    (response, wanted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn times_read_as_people_write_them() {
+        for (seconds, text) in [(0.0, "0:00"), (724.0, "12:04"), (3725.0, "1:02:05"), (f64::NAN, "0:00"), (-3.0, "0:00"), (59.99, "0:59")] {
+            assert_eq!(format_time(seconds), text);
+        }
+    }
+
+    #[test]
+    fn the_controls_go_when_the_mouse_rests() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut hide = AutoHide::default();
+        assert_eq!((hide.opacity(start, false), hide.next_change(start)), (0.0, None));
+        hide.moved(start);
+        assert_eq!(hide.opacity(at(1400), false), 1.0);
+        assert_eq!(hide.next_change(at(1400)), Some(at(1500)));
+        let fading = hide.opacity(at(1600), false);
+        assert!(fading > 0.0 && fading < 1.0, "{fading}");
+        assert!(hide.next_change(at(1600)).is_some());
+        assert_eq!(hide.opacity(at(1800), false), 0.0);
+        assert_eq!(hide.next_change(at(1800)), None);
+        assert_eq!(hide.opacity(at(10_000), true), 1.0);
+    }
+
+    fn model<'a>(video: Option<&'a PlayerState>) -> UiModel<'a> {
+        let image = video.is_none().then_some(((6000, 4000), 0.38));
+        UiModel { name: "a file", position: Some((12, 340)), image, video, error: None, fullscreen: false, opacity: 1.0 }
+    }
+
+    /// Draws twice, as egui needs to know its layout, and returns the names a screen reader gets, with the actions.
+    fn run(ctx: &Context, model: &UiModel, events: Vec<egui::Event>) -> (Vec<(String, Rect)>, Vec<Action>) {
+        ctx.enable_accesskit();
+        let mut result = (Vec::new(), Vec::new());
+        for events in [Vec::new(), events] {
+            let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0)));
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect, events, ..Default::default() }, |ui| result.1 = draw(ui.ctx(), model));
+            let nodes = output.platform_output.accesskit_update.take().unwrap().nodes;
+            result.0 = nodes
+                .iter()
+                .filter_map(|(_, node)| {
+                    let bounds = node.bounds()?;
+                    let rect = Rect::from_min_max(pos2(bounds.x0 as f32, bounds.y0 as f32), pos2(bounds.x1 as f32, bounds.y1 as f32));
+                    Some((node.label().or(node.value())?.to_owned(), rect))
+                })
+                .collect();
+            output.drop_without_applying_deltas();
+        }
+        result
+    }
+
+    /// The events of a click in the middle of the control with this name.
+    fn click(names: &[(String, Rect)], name: &str) -> Vec<egui::Event> {
+        let pos = names.iter().find(|(other, _)| other == name).unwrap_or_else(|| panic!("no {name}: {names:?}")).1.center();
+        let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        vec![egui::Event::PointerMoved(pos), button(true), button(false)]
+    }
+
+    #[test]
+    fn an_image_has_no_video_controls() {
+        let (names, _) = run(&Context::default(), &model(None), Vec::new());
+        let has = |name: &str| names.iter().any(|(other, _)| other == name);
+        assert!(has("Close") && has("Minimize") && has("Maximize"), "{names:?}");
+        assert!(!has("Play") && !has("Pause") && !has("Timeline") && !has("Volume"), "{names:?}");
+        assert_eq!(details(&model(None)), "6000 x 4000   38%   12 / 340");
+    }
+
+    #[test]
+    fn a_video_has_all_its_controls_and_they_work() {
+        let track = Track { id: 7, title: "English".into(), selected: true };
+        let video = PlayerState { duration: 100.0, audio: vec![track.clone()], subtitles: vec![track], ..PlayerState::default() };
+        let ctx = Context::default();
+        let (names, _) = run(&ctx, &model(Some(&video)), Vec::new());
+        for name in ["Play", "Timeline", "Mute", "Volume", "Slower", "Faster", "Audio", "Subtitles", "Fullscreen"] {
+            assert!(names.iter().any(|(other, _)| other == name), "no {name}: {names:?}");
+        }
+        for (name, action) in [
+            ("Play", Action::TogglePlay),
+            ("Mute", Action::ToggleMute),
+            ("Faster", Action::Faster),
+            ("Fullscreen", Action::ToggleFullscreen),
+            ("Close", Action::Close),
+        ] {
+            assert_eq!(run(&ctx, &model(Some(&video)), click(&names, name)).1, [action], "{name}");
+        }
+        let (_, actions) = run(&ctx, &model(Some(&video)), click(&names, "Timeline"));
+        let [Action::SeekTo { seconds, exact: true }] = actions[..] else { panic!("{actions:?}") };
+        assert!((seconds - 50.0).abs() < 1.0, "{seconds}");
+        // The menu opens, and has the tracks and a way to turn them off.
+        run(&ctx, &model(Some(&video)), click(&names, "Subtitles"));
+        let (names, _) = run(&ctx, &model(Some(&video)), Vec::new());
+        assert_eq!(run(&ctx, &model(Some(&video)), click(&names, "Off")).1, [Action::SelectSubtitle(None)]);
+    }
+
+    #[test]
+    fn nothing_but_messages_is_drawn_when_hidden() {
+        let ctx = Context::default();
+        let hidden = UiModel { opacity: 0.0, error: Some("it is broken"), ..model(None) };
+        let (names, _) = run(&ctx, &hidden, Vec::new());
+        assert!(!names.iter().any(|(name, _)| name == "Close"), "{names:?}");
+    }
+}

@@ -1,6 +1,7 @@
 //! Windows' side of [`crate::platform`].
 
-use std::path::Path;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use image::metadata::Orientation;
@@ -76,14 +77,21 @@ struct SystemImage {
 }
 
 /// Why Windows could not read an image, in words that help.
-fn explain(error: &windows::core::Error) -> String {
+fn explain(error: &windows::core::Error, path: &Path) -> String {
+    // (Windows cannot tell an unknown kind of image from something that is no image at all)
+    let heif = || {
+        let mut start = [0; 8];
+        std::fs::File::open(path).and_then(|mut file| file.read_exact(&mut start)).is_ok() && start.ends_with(b"ftyp")
+    };
     match error.code() {
-        WINCODEC_ERR_COMPONENTNOTFOUND | WINCODEC_ERR_COMPONENTINITIALIZEFAILURE => {
+        WINCODEC_ERR_COMPONENTNOTFOUND | WINCODEC_ERR_COMPONENTINITIALIZEFAILURE if heif() => {
             "Windows has no decoder for this image. HEIC and AVIF need \"HEIF Image Extensions\" from the Microsoft Store.".into()
         }
-        WINCODEC_ERR_UNKNOWNIMAGEFORMAT | WINCODEC_ERR_BADHEADER | WINCODEC_ERR_BADIMAGE => {
-            "This is not an image, or it is damaged".into()
-        }
+        WINCODEC_ERR_COMPONENTNOTFOUND
+        | WINCODEC_ERR_COMPONENTINITIALIZEFAILURE
+        | WINCODEC_ERR_UNKNOWNIMAGEFORMAT
+        | WINCODEC_ERR_BADHEADER
+        | WINCODEC_ERR_BADIMAGE => "This is not an image that can be read, or it is damaged".into(),
         _ => error.message(),
     }
 }
@@ -166,11 +174,11 @@ fn orientation(frame: &IWICBitmapFrameDecode) -> Option<Orientation> {
 /// Reads an image with Windows' own decoders: HEIC, AVIF and camera files, as far as their extensions are installed, and
 /// everything Windows itself knows. `fit` as in [`crate::image::decode()`].
 pub fn decode_with_system(path: &Path, fit: Option<(u32, u32)>) -> Result<Picture, String> {
-    let image = SystemImage::open(path).map_err(|e| explain(&e))?;
+    let image = SystemImage::open(path).map_err(|e| explain(&e, path))?;
     decode::check_size(image.size)?;
     let fixes = Fixes { orientation: image.orientation, profile: image.profile() };
     let (width, height) = decode::target_size(image.size, image.orientation, fit);
-    let pixels = image.pixels((width, height)).map_err(|e| explain(&e))?;
+    let pixels = image.pixels((width, height)).map_err(|e| explain(&e, path))?;
     let pixels = image::RgbaImage::from_raw(width, height, pixels).ok_or("The image has an unexpected size")?;
     Ok(decode::finish(pixels.into(), image.size, &fixes, fit))
 }
@@ -179,6 +187,18 @@ pub fn decode_with_system(path: &Path, fit: Option<(u32, u32)>) -> Result<Pictur
 pub fn dimensions_with_system(path: &Path) -> Option<(u32, u32)> {
     let image = SystemImage::open(path).ok()?;
     Some(decode::turned(image.size, image.orientation))
+}
+
+/// The system's font for a Chinese, Japanese or Korean character.
+pub fn font_for(character: char) -> Option<PathBuf> {
+    let name = match character {
+        '\u{3040}'..='\u{30FF}' | '\u{31F0}'..='\u{31FF}' | '\u{FF66}'..='\u{FF9F}' => "YuGothM.ttc",
+        '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}' | '\u{A960}'..='\u{A97F}' | '\u{AC00}'..='\u{D7FF}' => "malgun.ttf",
+        '\u{2E80}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}' | '\u{FE30}'..='\u{FE4F}' | '\u{FF00}'..='\u{FFEF}' => "msyh.ttc",
+        _ => return None,
+    };
+    let windows = std::env::var_os("SystemRoot")?;
+    Some(Path::new(&windows).join("Fonts").join(name))
 }
 
 /// Whether a file's content is on this computer. False for one that OneDrive and the like would download first.
