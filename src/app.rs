@@ -294,6 +294,9 @@ impl App {
             _ => part_of_screen(screen),
         };
         let mut session = Session::new(room, decode, Box::new(Player::load), wake);
+        if let Some(sound) = self.settings.sound() {
+            session.set_sound(sound);
+        }
         if self.options.mute {
             session.mute();
         }
@@ -923,9 +926,10 @@ impl ApplicationHandler<Wake> for App {
     }
 
     fn exiting(&mut self, _: &ActiveEventLoop) {
-        if let Some(last) = self.last_window.filter(|_| self.settings.get().startup == Startup::Last) {
-            self.settings.remember(last);
-        }
+        let last = self.last_window.filter(|_| self.settings.get().startup == Startup::Last);
+        // (--mute is for this once)
+        let sound = self.session.as_ref().and_then(Session::changed_sound).filter(|_| !self.options.mute);
+        self.settings.remember(last, sound);
         // The window goes at once. mpv takes a moment longer, and nothing is lost if it never finishes.
         if let Some(window) = &self.window {
             window.set_visible(false);

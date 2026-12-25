@@ -9,6 +9,7 @@ use crate::folder::Folder;
 use crate::gpu::Filter;
 use crate::image::{DecodeFn, Detail, Loaded, Loader, Picture};
 use crate::media::{MediaKind, kind_by_name};
+use crate::settings::Sound;
 use crate::timings::mark;
 use crate::video::{Command, Player, PlayerState};
 use crate::view::View;
@@ -152,6 +153,8 @@ pub struct Session {
     // These belong to the person, not to a file or to mpv, so they are kept here.
     volume: f64,
     muted: bool,
+    /// The person changed one of these two.
+    sound_changed: bool,
     speed: f64,
 }
 
@@ -172,6 +175,7 @@ impl Session {
             last_seek: None,
             volume: 100.0,
             muted: false,
+            sound_changed: false,
             speed: 1.0,
         }
     }
@@ -428,10 +432,12 @@ impl Session {
                 let volume = if let Action::SetVolume(volume) = action { volume } else { self.volume };
                 let by = if let Action::VolumeBy(by) = action { by } else { 0.0 };
                 self.volume = (volume + by).clamp(0.0, 100.0);
+                self.sound_changed = true;
                 Command::SetVolume(self.volume)
             }
             Action::ToggleMute => {
                 self.muted = !self.muted;
+                self.sound_changed = true;
                 Command::SetMute(self.muted)
             }
             Action::Faster | Action::Slower => {
@@ -465,6 +471,17 @@ impl Session {
     /// Starts without sound.
     pub fn mute(&mut self) {
         self.muted = true;
+    }
+
+    /// Starts as loud as this. For before the first file.
+    pub fn set_sound(&mut self, sound: Sound) {
+        (self.volume, self.muted) = (f64::from(sound.volume), sound.muted);
+    }
+
+    /// How loud videos are, if the person changed that.
+    pub fn changed_sound(&self) -> Option<Sound> {
+        // (from 0 to 100, see above)
+        self.sound_changed.then(|| Sound { volume: self.volume.round() as u8, muted: self.muted })
     }
 
     /// Follows the window's size. A minimised window has none, and changes nothing.
@@ -704,8 +721,12 @@ mod tests {
     #[test]
     fn speed_and_volume_have_steps_and_ends() {
         let (mut session, dir) = session(&[("clip.mp4", "1.mp4")]);
+        session.set_sound(Sound { volume: 40, muted: false });
         session.open(&dir.path().join("1.mp4"), Instant::now());
         wait_for(&mut session, "video", playing);
+        wait_for(&mut session, "the last volume", |s| state(s).volume == 40.0);
+        // (only what the person changes is kept for the next start)
+        assert_eq!(session.changed_sound(), None);
         let mut speeds = |action: Action, times: usize| -> Vec<f64> {
             (0..times)
                 .map(|_| {
@@ -726,6 +747,9 @@ mod tests {
             let state = state(s);
             (state.speed, state.volume, state.muted) == (0.25, 55.0, true)
         });
+        assert_eq!(session.changed_sound(), Some(Sound { volume: 55, muted: true }));
+        act(&mut session, Action::SetVolume(33.4));
+        assert_eq!(session.changed_sound(), Some(Sound { volume: 33, muted: true }));
     }
 
     #[test]
@@ -851,6 +875,6 @@ mod tests {
         assert!(!session.zoomed());
         // What makes no sense for an image does nothing.
         act(&mut session, Action::VolumeBy(-5.0));
-        assert_eq!(session.volume, 100.0);
+        assert_eq!((session.volume, session.changed_sound()), (100.0, None));
     }
 }

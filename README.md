@@ -60,7 +60,9 @@ With the mouse, the same for images and videos. The gear in the title bar change
 
 A zoomed picture or video is moved by dragging it.
 
-The settings also have the startup size: as large as the file (at first), the same as last time, maximized, or fullscreen. The choices are kept in `%APPDATA%\RustMedia\settings.toml`.
+The settings also have the startup size: as large as the file (at first), the same as last time, maximized, or fullscreen. The
+choices are kept in `%APPDATA%\RustMedia\settings.toml`. The volume, and whether the sound is off, are kept there too when a
+window in which you changed them is closed.
 Dragging moves a zoomed image, and otherwise the window.
 
 ## Speed
@@ -99,7 +101,8 @@ the [.NET SDK](https://dotnet.microsoft.com/download), for the tool of [Velopack
 
 ## What it reads and writes
 
-It never changes your files, uses no network, and reports nothing to anyone. It writes two things: your settings, in `%APPDATA%\RustMedia\settings.toml`, once you change one, and mpv's translated graphics code, about 60 KB in
+It never changes your files, uses no network, and reports nothing to anyone. It writes two things: your settings, in
+`%APPDATA%\RustMedia\settings.toml`, once you change one or the volume, and mpv's translated graphics code, about 60 KB in
 `%LOCALAPPDATA%\RustMedia\shaders`, so that later starts are faster. Both can be deleted at any time.
 
 The installer also enters its file types into your own part of the registry, under `Software\Classes` and `Software\RustMedia`.
