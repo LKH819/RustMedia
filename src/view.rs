@@ -4,7 +4,7 @@
 const MAX_SCALE: f32 = 32.0;
 /// What one step of zooming multiplies the scale by.
 const STEP: f32 = 1.2;
-/// The smallest window a file opens in: the controls have to fit.
+/// The smallest window a file opens in, in points: the controls have to fit.
 const SMALLEST_WINDOW: (u32, u32) = (480, 320);
 
 /// The size of `image` made to fit in `room`, never larger than it is.
@@ -30,10 +30,12 @@ pub fn part_of_screen(screen: (u32, u32)) -> (u32, u32) {
     (screen.0 * 4 / 5, screen.1 * 4 / 5)
 }
 
-/// The size of the window for its first file: the file's own, as far as [`part_of_screen`] allows.
-pub fn initial_window_size(media: (u32, u32), screen: (u32, u32)) -> (u32, u32) {
+/// The size of the window for its first file: the file's own, as far as [`part_of_screen`] allows. `scale`: screen pixels in
+/// a point.
+pub fn initial_window_size(media: (u32, u32), screen: (u32, u32), scale: f64) -> (u32, u32) {
     let (w, h) = fit_size(media, part_of_screen(screen));
-    (w.max(SMALLEST_WINDOW.0), h.max(SMALLEST_WINDOW.1))
+    let least = |points: u32, screen: u32| ((f64::from(points) * scale).round() as u32).min(screen);
+    (w.max(least(SMALLEST_WINDOW.0, screen.0)), h.max(least(SMALLEST_WINDOW.1, screen.1)))
 }
 
 /// A picture's place in a window, in screen pixels.
@@ -188,9 +190,12 @@ mod tests {
 
     #[test]
     fn the_first_window_has_the_files_size_within_the_screen() {
-        assert_eq!(initial_window_size((1000, 500), (1920, 1080)), (1000, 500));
-        assert_eq!(initial_window_size((6000, 4000), (1920, 1080)), (1296, 864));
-        assert_eq!(initial_window_size((16, 16), (1920, 1080)), (480, 320));
+        assert_eq!(initial_window_size((1000, 500), (1920, 1080), 1.0), (1000, 500));
+        assert_eq!(initial_window_size((6000, 4000), (1920, 1080), 1.0), (1296, 864));
+        assert_eq!(initial_window_size((16, 16), (1920, 1080), 1.0), (480, 320));
+        // (at 200% the controls are twice as large, in pixels)
+        assert_eq!(initial_window_size((16, 16), (3840, 2160), 2.0), (960, 640));
+        assert_eq!(initial_window_size((16, 16), (800, 600), 2.0), (800, 600));
     }
 
     #[test]

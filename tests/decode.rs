@@ -175,18 +175,55 @@ fn broken_files_are_errors() {
 }
 
 #[test]
-fn an_enormous_claim_is_refused_at_once() {
-    // A PNG's header with its checksum, and nothing behind it.
+fn a_camera_file_shows_its_large_preview_and_not_the_thumbnail_windows_finds() {
+    let mut tiff = std::io::Cursor::new(Vec::new());
+    image::RgbImage::from_pixel(32, 24, image::Rgb([0, 0, 255])).write_to(&mut tiff, image::ImageFormat::Tiff).unwrap();
+    for name in ["camera.nef", "camera.dng", "camera.cr2"] {
+        let (_dir, path) = file(name, &[tiff.get_ref().clone(), jpeg(None), vec![7; 99]].concat());
+        assert_eq!(decode(&path, None).unwrap().size, (64, 48), "{name}");
+    }
+    // Without a larger one, the small picture is better than none.
+    let (_dir, path) = file("small.nef", tiff.get_ref());
+    assert_eq!(decode(&path, None).unwrap().size, (32, 24));
+}
+
+#[test]
+fn a_small_animation_with_an_enormous_frame_is_refused() {
+    let side = 23_000u16.to_le_bytes();
+    let mut gif = b"GIF89a\x0A\0\x0A\0\x80\0\0\0\0\0\xFF\xFF\xFF\x2C\0\0\0\0".to_vec();
+    gif.extend([side, side].concat());
+    gif.extend(b"\0\x02\x02\x4C\x01\0\x3B");
+    let (_dir, path) = file("bomb.gif", &gif);
+    let start = Instant::now();
+    let error = decode(&path, None).unwrap_err();
+    assert!(start.elapsed() < Duration::from_millis(100), "it took {:?}: {error}", start.elapsed());
+    assert!(error.to_lowercase().contains("limit") || error.contains("too large"), "{error}");
+}
+
+#[test]
+fn many_bytes_per_pixel_count_too() {
+    let (_dir, path) = file("deep.png", &empty_png(22_000, 16));
+    let error = decode(&path, None).unwrap_err();
+    assert!(error.contains("too large"), "{error}");
+}
+
+/// A square RGBA PNG's header with its checksum, and nothing behind it.
+fn empty_png(side: u32, bits: u8) -> Vec<u8> {
     let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\x0DIHDR".to_vec();
-    png.extend(60_000u32.to_be_bytes());
-    png.extend(60_000u32.to_be_bytes());
-    png.extend([8, 6, 0, 0, 0]);
+    png.extend(side.to_be_bytes());
+    png.extend(side.to_be_bytes());
+    png.extend([bits, 6, 0, 0, 0]);
     let crc = png[12..].iter().fold(!0u32, |crc, byte| {
         (0..8).fold(crc ^ u32::from(*byte), |crc, _| if crc & 1 == 1 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 })
     });
     png.extend((!crc).to_be_bytes());
     png.extend(b"\0\0\0\x04IDAT\0\0\0\0\0\0\0\0");
-    let (_dir, path) = file("bomb.png", &png);
+    png
+}
+
+#[test]
+fn an_enormous_claim_is_refused_at_once() {
+    let (_dir, path) = file("bomb.png", &empty_png(60_000, 8));
     let start = Instant::now();
     let error = decode(&path, None).unwrap_err();
     assert!(start.elapsed() < Duration::from_millis(100));

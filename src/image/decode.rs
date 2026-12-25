@@ -66,8 +66,17 @@ fn decode_any(path: &Path, fit: Option<(u32, u32)>) -> Result<Picture, String> {
         return Err("The file is empty".into());
     }
     if is_raw(path) {
-        return platform::decode_with_system(path, fit)
-            .or_else(|error| embedded_preview(&std::fs::read(path).map_err(|e| e.to_string())?, fit).ok_or(error));
+        let system = platform::decode_with_system(path, fit);
+        // Without a decoder for the camera, Windows may still take the file for a TIFF and find only its thumbnail.
+        if system.is_ok() && !platform::opens_as_tiff(path) {
+            return system;
+        }
+        let pixels = |picture: &Picture| u64::from(picture.size.0) * u64::from(picture.size.1);
+        return match (system, embedded_preview(&std::fs::read(path).map_err(|e| e.to_string())?, fit)) {
+            (Ok(system), Some(preview)) if pixels(&system) >= pixels(&preview) => Ok(system),
+            (_, Some(preview)) => Ok(preview),
+            (system, None) => system,
+        };
     }
     let Some(format) = common_format(&start) else { return platform::decode_with_system(path, fit) };
     // Windows can decode a JPEG at a part of its size. A 24-megapixel one made for 1920 x 1080 takes it 63 ms, and 93 ms the
@@ -100,7 +109,7 @@ fn common_format(start: &[u8]) -> Option<ImageFormat> {
 
 fn decode_common(bytes: Vec<u8>, format: ImageFormat, fit: Option<(u32, u32)>) -> Result<Picture, String> {
     let explain = |error: image::ImageError| error.to_string();
-    // The size is checked before anything is reserved for the pixels, so the decoders' own limit is not needed.
+    // The size is checked before anything is reserved for the pixels. The decoders' own limit comes after it, made for that size.
     let reader = || {
         let mut reader = ImageReader::with_format(Cursor::new(&bytes[..]), format);
         reader.no_limits();
@@ -109,19 +118,31 @@ fn decode_common(bytes: Vec<u8>, format: ImageFormat, fit: Option<(u32, u32)>) -
     let mut decoder = reader().into_decoder().map_err(explain)?;
     let size = decoder.dimensions();
     check_size(size)?;
+    if decoder.total_bytes() > MOST_PIXELS * 4 {
+        return Err(format!("The image is too large: {} x {} pixels of {} bytes", size.0, size.1, decoder.color_type().bytes_per_pixel()));
+    }
+    // An animation's frame has a size of its own, which may be a lie even if the whole picture is small. The most that an honest
+    // file needs is two pictures and a frame with 8 bytes a pixel, and some for the decoder.
+    let mut limits = Limits::no_limits();
+    limits.max_alloc = Some(u64::from(size.0) * u64::from(size.1) * 4 * 5 + (64 << 20));
+    decoder.set_limits(limits.clone()).map_err(explain)?;
     let fixes = Fixes {
         orientation: decoder.orientation().unwrap_or(Orientation::NoTransforms),
         profile: decoder.icc_profile().ok().flatten(),
     };
     let data = Cursor::new(&bytes[..]);
     let frames = match format {
-        ImageFormat::Gif => Some(GifDecoder::new(data).map_err(explain)?.into_frames()),
+        ImageFormat::Gif => {
+            let mut gif = GifDecoder::new(data).map_err(explain)?;
+            gif.set_limits(limits).map_err(explain)?;
+            Some(gif.into_frames())
+        },
         ImageFormat::WebP => {
             let webp = WebPDecoder::new(data).map_err(explain)?;
             webp.has_animation().then(|| webp.into_frames())
         }
         ImageFormat::Png => {
-            let png = PngDecoder::with_limits(data, Limits::no_limits()).map_err(explain)?;
+            let png = PngDecoder::with_limits(data, limits).map_err(explain)?;
             if png.is_apng().map_err(explain)? { Some(png.apng().map_err(explain)?.into_frames()) } else { None }
         }
         _ => None,

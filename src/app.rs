@@ -218,6 +218,8 @@ struct App {
     visible: bool,
     /// It has the size of its first file. Later files do not change it.
     sized: bool,
+    /// Where the program itself put the window.
+    placed: Option<(PhysicalPosition<i32>, PhysicalSize<u32>)>,
     pace: Pace,
     /// When `--then` is due.
     then_at: Option<Instant>,
@@ -245,6 +247,7 @@ impl App {
             frame_due: false,
             visible: false,
             sized: false,
+            placed: None,
             pace: Pace::default(),
             then_at: None,
             failed: None,
@@ -305,12 +308,16 @@ impl App {
             return;
         }
         self.sized = media.is_some();
-        if let Some(monitor) = window.current_monitor() {
+        let place = |window: &Window| Some((window.outer_position().ok()?, window.inner_size()));
+        // (someone who waited for a slow file may have put the window where they want it by now)
+        let untouched = window.fullscreen().is_none() && !window.is_maximized() && (!self.visible || self.placed == place(window));
+        if let Some(monitor) = window.current_monitor().filter(|_| untouched) {
             let (screen, corner) = (monitor.size(), monitor.position());
-            let (w, h) = initial_window_size(media.unwrap_or(PLAIN_SIZE), (screen.width, screen.height));
+            let (w, h) = initial_window_size(media.unwrap_or(PLAIN_SIZE), (screen.width, screen.height), window.scale_factor());
             let _ = window.request_inner_size(PhysicalSize::new(w, h));
             let middle = |start: i32, screen: u32, size: u32| start + (screen.saturating_sub(size) / 2) as i32;
             window.set_outer_position(PhysicalPosition::new(middle(corner.x, screen.width, w), middle(corner.y, screen.height, h)));
+            self.placed = place(window);
         }
         let size = window.inner_size();
         if let Some(session) = &mut self.session {
@@ -333,20 +340,22 @@ impl App {
     fn update(&mut self) {
         let (Some(session), Some(canvas)) = (&mut self.session, &self.canvas) else { return };
         let was_opening = session.opening_since().is_some();
+        let (wanted, mut attached) = (session.needs_player(), Ok(()));
         if let Some(player) = session.player() {
-            if player.ready() && !player.attached() {
+            if wanted && player.ready() && !player.attached() {
                 mark("mpv loaded");
-                if let Err(message) = player.attach(&canvas.gpu.video_target()) {
-                    self.failed = Some(message);
-                    return;
-                }
+                attached = player.attach(&canvas.gpu.video_target());
             }
             if player.frame_ready() {
                 self.frame_due = true;
                 session.frame_arrived();
             }
         }
-        let changed = session.update(Instant::now());
+        let mut changed = session.update(Instant::now());
+        if let Err(reason) = attached {
+            session.fail(reason);
+            changed = true;
+        }
         let opened = was_opening && session.opening_since().is_none();
         let size = match session.shown() {
             _ if !opened || self.sized => None,
@@ -378,12 +387,20 @@ impl App {
         self.then_at = Some(Instant::now() + after);
     }
 
-    /// Draws one frame. After a loss of the graphics device it makes everything again, and draws on the new one.
+    /// Draws one frame. After a loss of the graphics device it makes everything again, and draws on the new one. When that is
+    /// not it, the file is to blame, and the window says so instead of showing it.
     fn redraw(&mut self) {
-        let result = match self.draw_frame() {
-            Err(GpuError::DeviceLost) => self.replace_canvas().and_then(|()| self.draw_frame()),
-            result => result,
-        };
+        let mut result = self.draw_frame();
+        let lost = self.canvas.as_ref().is_some_and(|canvas| canvas.gpu.is_lost());
+        if result.is_err() && (lost || matches!(result, Err(GpuError::DeviceLost))) {
+            result = self.replace_canvas().and_then(|()| self.draw_frame());
+        }
+        if let (Err(error), Some(_), Some(session)) = (&result, &self.canvas, &mut self.session)
+            && matches!(session.shown(), Shown::Image(_) | Shown::Video { .. })
+        {
+            session.fail(error.to_string());
+            result = self.draw_frame();
+        }
         if let Err(error) = result {
             self.failed = Some(error.to_string());
         }
@@ -558,7 +575,9 @@ impl App {
             Hold::Title | Hold::Picture => {
                 // There is nothing to pan, so the window moves. From here on the drag is the system's.
                 self.mouse.pressed = None;
-                let _ = window.drag_window();
+                if window.fullscreen().is_none() {
+                    let _ = window.drag_window();
+                }
             }
         }
     }
@@ -615,7 +634,9 @@ impl App {
             self.act(event_loop, Action::TogglePlay);
         }
         if double {
-            self.act(event_loop, if hold == Hold::Title { Action::ToggleMaximize } else { Action::ToggleFullscreen });
+            let fullscreen = self.window.as_ref().is_some_and(|window| window.fullscreen().is_some());
+            let title = hold == Hold::Title && !fullscreen;
+            self.act(event_loop, if title { Action::ToggleMaximize } else { Action::ToggleFullscreen });
         }
     }
 
@@ -706,7 +727,9 @@ impl ApplicationHandler<Wake> for App {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
-            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+            // (when the window gets the focus, winit makes up a press for every key that is held. The Esc that just closed another
+            // window is not meant for this one)
+            WindowEvent::KeyboardInput { event, is_synthetic: false, .. } if event.state == ElementState::Pressed => {
                 let Some(session) = &self.session else { return };
                 // (winit misses the letter of a key that is let go very quickly. The keyboard's layout has it too)
                 let key = match &event.logical_key {

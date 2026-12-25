@@ -2,7 +2,6 @@
 #![windows_subsystem = "windows"]
 
 use std::path::PathBuf;
-use std::process::ExitCode;
 use std::time::Duration;
 
 use rustmedia::app::{self, Options};
@@ -28,7 +27,7 @@ fn options(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Options, St
     Ok(options)
 }
 
-fn main() -> ExitCode {
+fn main() {
     let result = options(std::env::args_os().skip(1)).and_then(|options| {
         if options.timings {
             rustmedia::platform::attach_console();
@@ -36,12 +35,9 @@ fn main() -> ExitCode {
         rustmedia::timings::init(options.timings);
         app::run(options)
     });
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(message) => {
-            rustmedia::platform::attach_console();
-            eprintln!("rustmedia: {message}");
-            ExitCode::FAILURE
-        }
+    if let Err(message) = &result {
+        rustmedia::platform::report(message);
     }
+    // (everything is closed by now)
+    rustmedia::platform::end_process(result.is_err().into())
 }

@@ -1,6 +1,6 @@
 //! Windows' side of [`crate::platform`].
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -52,13 +52,21 @@ pub fn process_age() -> Duration {
     }
 }
 
+/// Ends this process at once. Libraries get no chance to clean up, so none can get stuck at it: the graphics driver and mpv
+/// have threads of their own.
+pub fn end_process(code: u8) -> ! {
+    let _ = std::io::stdout().flush();
+    // SAFETY: no pointers; the handle is this process's own pseudo handle. No file is half written: only caches ever are.
+    let _ = unsafe { TerminateProcess(GetCurrentProcess(), u32::from(code)) };
+    std::process::exit(code.into())
+}
+
 /// Ends this process after a time, whatever its threads are doing then. For a process that is ending anyway: a graphics driver
 /// or mpv that is stuck must not leave it behind, unseen.
 pub fn end_process_after(time: Duration) {
     std::thread::spawn(move || {
         std::thread::sleep(time);
-        // SAFETY: no pointers; the handle is this process's own pseudo handle. No file is ever written, so none is left half done.
-        let _ = unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+        end_process(0);
     });
 }
 
@@ -68,6 +76,21 @@ pub fn attach_console() {
     use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
     // SAFETY: no pointers. It fails when there is no terminal, which is fine.
     let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+}
+
+/// Says why the program cannot go on: in the terminal it was started from, or in a message box when there is none.
+pub fn report(message: &str) {
+    use windows::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE};
+    use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+    attach_console();
+    // SAFETY: no pointers but the texts, which live through the call.
+    unsafe {
+        if GetStdHandle(STD_ERROR_HANDLE).is_ok_and(|handle| !handle.is_invalid()) {
+            eprintln!("rustmedia: {message}");
+        } else {
+            MessageBoxW(None, &HSTRING::from(message), w!("RustMedia"), MB_OK | MB_ICONERROR);
+        }
+    }
 }
 
 thread_local! {
@@ -195,6 +218,16 @@ pub fn decode_with_system(path: &Path, fit: Option<(u32, u32)>) -> Result<Pictur
     let pixels = image.pixels((width, height)).map_err(|e| explain(&e, path))?;
     let pixels = image::RgbaImage::from_raw(width, height, pixels).ok_or("The image has an unexpected size")?;
     Ok(decode::finish(pixels.into(), image.size, &fixes, fit))
+}
+
+/// Whether Windows reads this file as an ordinary TIFF.
+pub fn opens_as_tiff(path: &Path) -> bool {
+    let format = || {
+        let factory = IMAGING.with(Clone::clone)?;
+        // SAFETY: the name lives through the call.
+        unsafe { factory.CreateDecoderFromFilename(&HSTRING::from(path), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?.GetContainerFormat() }
+    };
+    format().is_ok_and(|format: windows::core::GUID| format == GUID_ContainerFormatTiff)
 }
 
 /// The upright size, from the start of the file.

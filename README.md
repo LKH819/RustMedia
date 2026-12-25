@@ -43,7 +43,7 @@ already in Windows' cache. The photos are 24-megapixel JPEGs, the videos H.264 a
 
 | | Measured | Goal |
 |---|---|---|
-| Photo, program not running | 209 to 222 ms | under 300 ms |
+| Photo, program not running | 209 to 228 ms | under 300 ms |
 | Another photo, not read ahead | 75 ms | under 100 ms |
 | The next photo in the folder, read ahead | 8 ms | the next screen refresh |
 | First video after a photo | 137 ms | under 200 ms |

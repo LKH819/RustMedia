@@ -144,6 +144,8 @@ pub struct Session {
     window: (u32, u32),
     /// When to ask for a preview of the window's new size.
     refit_at: Option<Instant>,
+    /// mpv got the file because nothing else could read it. It may be an image or a video.
+    last_try: bool,
     last_seek: Option<Instant>,
     // These belong to the person, not to a file or to mpv, so they are kept here.
     volume: f64,
@@ -163,6 +165,7 @@ impl Session {
             shown: Shown::Nothing,
             window,
             refit_at: None,
+            last_try: false,
             last_seek: None,
             volume: 100.0,
             muted: false,
@@ -219,8 +222,7 @@ impl Session {
             Shown::Image(image) if image.path == path => image.view.room(),
             _ => self.window,
         };
-        let by_player = self.opening.as_ref().map_or(matches!(self.shown, Shown::Video { .. }), |opening| opening.by_player);
-        self.loader.show((!by_player).then_some((path, room)), neighbours, self.window);
+        self.loader.show((!self.needs_player()).then_some((path, room)), neighbours, self.window);
     }
 
     /// Takes in what other threads have done. True when the window has to be drawn again.
@@ -269,7 +271,11 @@ impl Session {
         self.opening = None;
     }
 
-    fn fail(&mut self, reason: String) {
+    /// What is shown, or about to be, cannot be drawn: says so instead of it.
+    pub fn fail(&mut self, reason: String) {
+        if let Some(player) = &self.player {
+            player.send(Command::Stop);
+        }
         self.opening = None;
         self.shown = Shown::Error(reason);
     }
@@ -279,15 +285,17 @@ impl Session {
         let Some(player) = &self.player else { return false };
         let state = player.state();
         let Some(opening) = self.opening.as_ref().filter(|opening| opening.by_player) else {
-            let playing = matches!(self.shown, Shown::Video { .. });
-            if let Some(reason) = state.error.filter(|_| playing) {
+            let Shown::Video { still } = &mut self.shown else { return false };
+            // (mpv says what kind of file it is a moment after its first frame)
+            let changed = std::mem::replace(still, self.last_try && state.still) != *still;
+            if let Some(reason) = state.error {
                 self.fail(reason);
                 return true;
             }
-            return false;
+            return changed;
         };
         // (mpv may still be at the file before this one. Without any file, the error is about mpv itself)
-        let same = state.path.as_ref() == Some(&opening.path);
+        let same = state.path.as_ref() == Some(&opening.path) && player.is_current(&state);
         if let Some(reason) = state.error.filter(|_| same || state.path.is_none()) {
             let reason = opening.first_error.clone().unwrap_or(reason);
             self.fail(reason);
@@ -300,7 +308,8 @@ impl Session {
         }
         // (a file with sound only never has a size)
         if same && (state.size.is_some() || (state.playing && now >= opening.since + SHOW_ANYWAY)) {
-            self.shown = Shown::Video { still: opening.first_error.is_some() };
+            self.last_try = opening.first_error.is_some();
+            self.shown = Shown::Video { still: self.last_try && state.still };
             self.opening = None;
             return true;
         }
@@ -311,9 +320,13 @@ impl Session {
     /// file until the frame was taken.
     pub fn frame_arrived(&mut self) {
         if let Some(opening) = self.opening.as_ref().filter(|opening| opening.by_player)
-            && self.player.as_ref().is_some_and(|player| player.state().path.as_ref() == Some(&opening.path))
+            && let Some(player) = &self.player
+            && let state = player.state()
+            && state.path.as_ref() == Some(&opening.path)
+            && player.is_current(&state)
         {
-            self.shown = Shown::Video { still: opening.first_error.is_some() };
+            self.last_try = opening.first_error.is_some();
+            self.shown = Shown::Video { still: self.last_try && state.still };
         }
     }
 
@@ -483,6 +496,11 @@ impl Session {
         self.loader.only_first(on);
     }
 
+    /// Whether mpv is needed for what is shown or opening.
+    pub fn needs_player(&self) -> bool {
+        self.opening.as_ref().map_or(matches!(self.shown, Shown::Video { .. }), |opening| opening.by_player)
+    }
+
     /// Whether the screen has to stay on, because someone is watching without touching anything.
     pub fn keeps_awake(&self) -> bool {
         matches!(self.shown, Shown::Video { still: false }) && self.player_state().is_some_and(|state| state.playing)
@@ -584,8 +602,10 @@ mod tests {
 
     #[test]
     fn an_image_only_mpv_can_read_is_shown_without_controls() {
-        let (mut session, dir) = session(&[("clip.mp4", "strange.jpg")]);
-        session.open(&dir.path().join("strange.jpg"), Instant::now());
+        let (mut session, dir) = session(&[]);
+        let ppm = [b"P6 64 48 255\n".to_vec(), vec![200; 64 * 48 * 3]].concat();
+        std::fs::write(dir.path().join("strange.ppm"), ppm).unwrap();
+        session.open(&dir.path().join("strange.ppm"), Instant::now());
         wait_for(&mut session, "mpv's picture", |s| matches!(s.shown, Shown::Video { still: true }) && s.opening.is_none());
         assert_eq!(session.kind(), MediaKind::Image);
         assert!(session.player_state().is_none());
@@ -707,5 +727,50 @@ mod tests {
         assert_eq!(seek(&mut session, 79, false), Duration::ZERO);
         assert_eq!(seek(&mut session, 80, false), Duration::from_millis(80));
         assert_eq!(seek(&mut session, 90, true), Duration::from_millis(90), "the last one always counts");
+    }
+
+    #[test]
+    fn a_video_with_an_unknown_name_can_be_played() {
+        let (mut session, dir) = session(&[("clip.mp4", "film.xyz")]);
+        session.open(&dir.path().join("film.xyz"), Instant::now());
+        wait_for(&mut session, "video with controls", playing);
+        act(&mut session, Action::TogglePlay);
+        wait_for(&mut session, "pause", |s| !state(s).playing);
+        assert_eq!(session.kind(), MediaKind::Video);
+    }
+
+    #[test]
+    fn a_video_that_was_repaired_opens_without_the_old_error() {
+        let (mut session, dir) = session(&[("clip.mp4", "1.mp4")]);
+        let path = dir.path().join("2.mp4");
+        for _ in 0..3 {
+            std::fs::write(&path, "half a copy").unwrap();
+            session.open(&path, Instant::now());
+            wait_for(&mut session, "error", |s| matches!(s.shown, Shown::Error(_)));
+            wait_for(&mut session, "copy", |_| std::fs::copy(dir.path().join("1.mp4"), &path).is_ok());
+            session.open(&path, Instant::now());
+            // (at once: mpv's thread may not have looked at the new file yet)
+            session.update(Instant::now());
+            wait_for(&mut session, "opening", |s| s.opening.is_none());
+            assert!(!matches!(session.shown, Shown::Error(_)), "the old error is back");
+            session.open(&dir.path().join("1.mp4"), Instant::now());
+            wait_for(&mut session, "other video", playing);
+        }
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_drawn_says_so_and_the_next_one_opens() {
+        let (mut session, dir) = session(&[("photo.jpg", "1.jpg"), ("clip.mp4", "2.mp4"), ("photo.jpg", "3.jpg")]);
+        session.open(&dir.path().join("1.jpg"), Instant::now());
+        wait_for(&mut session, "image", image_named("1.jpg"));
+        session.fail("too large for the graphics card".into());
+        assert!(matches!(&session.shown, Shown::Error(reason) if reason.contains("too large")));
+        act(&mut session, Action::Next);
+        wait_for(&mut session, "video", playing);
+        session.fail("mpv cannot draw".into());
+        wait_for(&mut session, "silence", |s| !state(s).playing && state(s).path.is_none());
+        assert!(matches!(session.shown, Shown::Error(_)) && !session.needs_player());
+        act(&mut session, Action::Next);
+        wait_for(&mut session, "other image", image_named("3.jpg"));
     }
 }

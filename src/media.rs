@@ -19,7 +19,8 @@ const IMAGES: &[&str] = &[
 
 /// Extensions opened as videos. `ts` is not here: see [`is_transport_stream`].
 const VIDEOS: &[&str] = &[
-    "mp4", "m4v", "mov", "mkv", "webm", "avi", "wmv", "asf", "flv", "m2ts", "mts", "mpg", "mpeg", "vob", "ogv", "3gp",
+    "mp4", "m4v", "mov", "mkv", "webm", "avi", "wmv", "asf", "flv", "f4v", "m2ts", "mts", "m2t", "mpg", "mpeg", "mpe", "m1v", "m2v",
+    "mpv", "vob", "ogv", "ogm", "3gp", "3g2", "divx", "rm", "rmvb", "mxf", "dv", "wtv",
 ];
 
 /// The kind of `path`, or `None` for a file this program does not open. Reads the file only when it is a `.ts`.

@@ -95,6 +95,9 @@ pub trait Gpu {
     /// The surface of the frame being drawn, for mpv.
     fn video_target(&self) -> VideoTarget;
 
+    /// Whether the graphics card was reset or removed. An error elsewhere may only be a result of it.
+    fn is_lost(&self) -> bool;
+
     /// Shows the frame, waiting for the screen's refresh.
     fn present(&mut self) -> Result<(), GpuError>;
 

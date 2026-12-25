@@ -254,3 +254,21 @@ fn a_video_goes_on_after_the_graphics_device_was_replaced() {
     draw_until(&mut gpu, &mut player, "rest", &|s| s.size.is_some() && (s.playing || s.ended));
     assert!(player.state().position > 0.7, "it started over at {}", player.state().position);
 }
+
+#[test]
+fn a_video_that_was_left_before_mpv_was_ready_does_not_play() {
+    let window = common::HiddenWindow::new(320, 180);
+    let gpu = window.gpu();
+    let mut player = Player::load_for_tests(false, Arc::new(|| {}));
+    player.send(Command::Open(media("clip.mp4")));
+    player.send(Command::Stop);
+    let start = Instant::now();
+    while !player.ready() {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    player.attach(&gpu.video_target()).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    let state = player.state();
+    assert!(state.path.is_none() && !state.playing, "{state:?}");
+}

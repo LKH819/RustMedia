@@ -8,7 +8,9 @@ mod ffi;
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use ffi::{Event, Format, Mpv, RenderContext, Value};
 
@@ -76,6 +78,10 @@ pub struct PlayerState {
     pub dropped_frames: u64,
     /// How many seconds the sound is ahead of the picture. Only known with `--timings`.
     pub sync: f64,
+    /// It is an image, with nothing to play.
+    pub still: bool,
+    /// How many files had been asked for when this one was opened. See [`Player::is_current`].
+    pub opens: u64,
     /// Why the file, or mpv itself, could not be opened.
     pub error: Option<String>,
 }
@@ -97,6 +103,8 @@ impl Default for PlayerState {
             hardware_decoder: None,
             dropped_frames: 0,
             sync: 0.0,
+            still: false,
+            opens: 0,
             error: None,
         }
     }
@@ -115,6 +123,10 @@ struct Shared {
     state: Mutex<PlayerState>,
     /// Set once mpv runs.
     mpv: OnceLock<Mpv>,
+    /// mpv is about to be destroyed: nobody may touch it any more.
+    ended: Mutex<bool>,
+    /// How many files the player was asked to open.
+    opens: AtomicU64,
     /// Tells the window's thread that something changed.
     wake: Arc<dyn Fn() + Send + Sync>,
 }
@@ -151,7 +163,7 @@ impl Player {
     }
 
     fn start(wake: Arc<dyn Fn() + Send + Sync>, output: Vec<(&'static str, String)>) -> Player {
-        let shared = Arc::new(Shared { state: Mutex::default(), mpv: OnceLock::new(), wake });
+        let shared = Arc::new(Shared { state: Mutex::default(), mpv: OnceLock::new(), ended: Mutex::default(), opens: AtomicU64::new(0), wake });
         let (messages, inbox) = channel();
         let theirs = shared.clone();
         std::thread::spawn(move || {
@@ -165,15 +177,25 @@ impl Player {
 
     /// Passes a command on. Never waits. Commands sent while mpv is loading are done once it runs.
     pub fn send(&self, command: Command) {
+        if matches!(command, Command::Open(_)) {
+            self.shared.opens.fetch_add(1, Relaxed);
+        }
         self.post(Message::Command(command));
     }
 
     fn post(&self, message: Message) {
         // (it fails when mpv could not be loaded, which the state says)
         let _ = self.messages.send(message);
-        if let Some(mpv) = self.shared.mpv.get() {
+        // (mpv's thread may have got the message already. When it was the last one, mpv is going away)
+        let ended = self.shared.ended.lock().unwrap_or_else(PoisonError::into_inner);
+        if let (Some(mpv), false) = (self.shared.mpv.get(), *ended) {
             mpv.wake();
         }
+    }
+
+    /// Whether a state is about the file that was asked for last, and not still about one before it.
+    pub fn is_current(&self, state: &PlayerState) -> bool {
+        state.opens == self.shared.opens.load(Relaxed)
     }
 
     /// Whether mpv runs, so [`Player::attach`] can be called.
@@ -317,6 +339,12 @@ fn control(shared: &Shared, inbox: &Receiver<Message>, output: &[(&str, String)]
     'run: loop {
         // (first the messages: one may have come before `shared.mpv` was set, with nobody to wake)
         for message in inbox.try_iter() {
+            match &message {
+                Message::Command(Command::Open(_)) => file.opens += 1,
+                // (it was left before it could be opened)
+                Message::Command(Command::Stop) => waiting = None,
+                _ => {}
+            }
             let message = match message {
                 Message::Attached if attached => {
                     // Another graphics device. mpv closed the picture with the old one, so the file is opened again.
@@ -335,6 +363,8 @@ fn control(shared: &Shared, inbox: &Receiver<Message>, output: &[(&str, String)]
                 }
                 Message::Command(open @ Command::Open(_)) if !attached => {
                     waiting = Some(open);
+                    // (the window's thread may have to try again to attach)
+                    (shared.wake)();
                     continue;
                 }
                 other => other,
@@ -365,7 +395,8 @@ fn control(shared: &Shared, inbox: &Receiver<Message>, output: &[(&str, String)]
         file.report(&mut shared.state());
         (shared.wake)();
     }
-    // SAFETY: `Quit` is sent by the player's drop, after its last use of mpv.
+    *shared.ended.lock().unwrap_or_else(PoisonError::into_inner) = true;
+    // SAFETY: the player sent `Quit` when it was dropped, after its last use of mpv but for waking it, which `ended` stops.
     unsafe { mpv.destroy() };
     Ok(())
 }
@@ -376,6 +407,8 @@ fn control(shared: &Shared, inbox: &Receiver<Message>, output: &[(&str, String)]
 /// kept from one file to the next, and `loaded` and `started` say when they are the open file's.
 #[derive(Default)]
 struct File {
+    /// How many files were asked for until now.
+    opens: u64,
     /// mpv's number for it, to tell its events from an earlier file's.
     entry: Option<i64>,
     /// The number of the file its events are about now.
@@ -431,9 +464,21 @@ impl File {
         state.size = (self.started && self.size.0 >= 1.0 && self.size.1 >= 1.0).then_some((self.size.0 as u32, self.size.1 as u32));
         state.audio = self.tracks("audio");
         state.subtitles = self.tracks("sub");
+        state.still = self.is_still();
         state.hardware_decoder.clone_from(&self.hardware_decoder);
         state.dropped_frames = (self.dropped.0 + self.dropped.1) as u64;
         state.sync = self.sync;
+    }
+
+    /// Whether there is only a picture, with nothing to play.
+    fn is_still(&self) -> bool {
+        let Value::List(tracks) = &self.tracks else { return false };
+        let is = |track: &Value, kind| track.get("type").and_then(Value::text) == Some(kind);
+        let mut pictures = tracks.iter().filter(|track| is(track, "video")).peekable();
+        self.loaded
+            && pictures.peek().is_some()
+            && pictures.all(|track| track.get("image").is_some_and(Value::is_set))
+            && !tracks.iter().any(|track| is(track, "audio"))
     }
 
     /// The tracks of one type.
@@ -458,7 +503,7 @@ fn open(mpv: &Mpv, shared: &Shared, file: &mut File, path: &Path, resume: Option
     (file.entry, file.loaded, file.started) = (None, false, false);
     {
         let mut state = shared.state();
-        (state.path, state.error) = (Some(path.to_owned()), None);
+        (state.path, state.error, state.opens) = (Some(path.to_owned()), None, file.opens);
         file.report(&mut state);
     }
     // (a full path: a relative name could read as an option or an address)

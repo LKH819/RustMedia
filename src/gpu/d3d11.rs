@@ -460,6 +460,11 @@ impl Gpu for D3d11Gpu {
         VideoTarget::D3d11 { device: self.kit.device.as_raw(), texture }
     }
 
+    fn is_lost(&self) -> bool {
+        // SAFETY: takes no pointers, on a live device.
+        unsafe { self.kit.device.GetDeviceRemovedReason() }.is_err()
+    }
+
     fn present(&mut self) -> Result<(), GpuError> {
         // SAFETY: the swap chain is alive.
         unsafe { self.swap_chain.Present(1, DXGI_PRESENT(0)) }.ok().map_err(failed("showing a frame"))
