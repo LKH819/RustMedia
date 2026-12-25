@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use rustmedia::gpu::{Filter, Gpu, TextureId};
 use rustmedia::video::{Command, Player, PlayerState};
 
 fn media(name: &str) -> PathBuf {
@@ -121,4 +122,95 @@ fn the_end_is_reported_and_play_starts_again() {
     wait_for(&player, "end", |s| s.ended && !s.playing);
     player.send(Command::TogglePlay);
     wait_for(&player, "restart", |s| !s.ended && s.playing && s.position < 1.0);
+}
+
+/// Draws the clip's newest frame, with a half transparent white square in the corner when `overlay`, and reads it back.
+fn draw(gpu: &mut dyn Gpu, player: &mut Player, white: TextureId, overlay: bool) -> Vec<u8> {
+    gpu.begin_frame([0.0, 0.0, 0.0, 1.0]).unwrap();
+    player.render(&gpu.video_target()).unwrap();
+    if overlay {
+        let (vertices, indices) = common::quad(0.0, 0.0, 40.0, 40.0, [128; 4]);
+        gpu.draw(white, &vertices, &indices, None, Filter::Linear);
+    }
+    let pixels = gpu.read_back().unwrap();
+    gpu.present().unwrap();
+    player.swapped();
+    pixels
+}
+
+#[test]
+fn video_is_drawn_with_an_overlay_on_top() {
+    let window = common::HiddenWindow::new(320, 180);
+    let mut gpu = window.gpu();
+    let white = gpu.create_texture(1, 1, &[255; 4], false).unwrap();
+    let mut player = Player::load_for_tests(false, Arc::new(|| {}));
+    player.send(Command::Open(media("clip.mp4")));
+    let start = Instant::now();
+    while !player.ready() {
+        assert!(start.elapsed() < Duration::from_secs(10), "mpv did not load: {:?}", player.state().error);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    player.attach(&gpu.video_target()).unwrap();
+    let next_frame = |player: &Player| {
+        let start = Instant::now();
+        while !player.frame_ready() {
+            assert!(start.elapsed() < Duration::from_secs(10), "no frame: {:?}", player.state());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    next_frame(&player);
+    let first = draw(&mut gpu, &mut player, white, false);
+    let centre = common::pixel(&first, 320, 160, 90);
+    assert!(centre[..3].iter().any(|&c| c > 30), "the centre is black: {centre:?}");
+    // (the same frame again, unless a new one came: the overlay is much stronger than the difference)
+    let covered = draw(&mut gpu, &mut player, white, true);
+    let sum = |pixels: &[u8]| (0..40).flat_map(|y| (0..40).map(move |x| (x, y))).map(|(x, y)| common::pixel(pixels, 320, x, y)[..3].iter().map(|&c| u64::from(c)).sum::<u64>()).sum::<u64>();
+    assert!(sum(&covered) > sum(&first) + 40 * 40 * 3 * 30, "no overlay: {} then {}", sum(&first), sum(&covered));
+
+    std::thread::sleep(Duration::from_millis(500));
+    next_frame(&player);
+    let later = draw(&mut gpu, &mut player, white, false);
+    let changed = first.iter().zip(&later).filter(|(a, b)| a.abs_diff(**b) > 20).count();
+    assert!(changed > 1000, "the picture does not move: {changed}");
+
+    // the window changes size while the video plays, and the surface goes before the player does
+    gpu.resize(640, 360).unwrap();
+    draw(&mut gpu, &mut player, white, true);
+    player.detach();
+}
+
+#[test]
+fn a_second_file_like_the_first_reports_everything_again() {
+    let player = headless();
+    player.send(Command::Open(media("clip.mp4")));
+    let first = wait_for(&player, "first clip", opened);
+    player.send(Command::Open(media("clip.mp4")));
+    wait_for(&player, "closing", |s| s.size.is_none());
+    let second = wait_for(&player, "second clip", opened);
+    assert_eq!((second.size, second.duration, second.audio), (first.size, first.duration, first.audio));
+}
+
+/// Opening and closing must neither hang nor crash, also when the player goes in the middle of a video.
+#[test]
+fn twenty_players_open_and_close_on_one_device() {
+    let window = common::HiddenWindow::new(320, 180);
+    let mut gpu = window.gpu();
+    let white = gpu.create_texture(1, 1, &[255; 4], false).unwrap();
+    for round in 0..20 {
+        let mut player = Player::load_for_tests(false, Arc::new(|| {}));
+        player.send(Command::Open(media("clip.mp4")));
+        let start = Instant::now();
+        let mut frames = 0;
+        while frames < 3 {
+            assert!(start.elapsed() < Duration::from_secs(10), "round {round}: {:?}", player.state());
+            if player.ready() && !player.attached() {
+                player.attach(&gpu.video_target()).unwrap();
+            }
+            if player.frame_ready() {
+                draw(&mut gpu, &mut player, white, true);
+                frames += 1;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
 }

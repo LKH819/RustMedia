@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
-use ffi::{Event, Format, Mpv, Value};
+use ffi::{Event, Format, Mpv, RenderContext, Value};
+
+use crate::gpu::VideoTarget;
 
 /// mpv's file name on this system.
 const LIBRARY: &str = if cfg!(windows) { "libmpv-2.dll" } else { "libmpv.2.dylib" };
@@ -67,6 +69,8 @@ pub struct PlayerState {
     pub subtitles: Vec<Track>,
     /// How the graphics card decodes the video. `None` when the processor does it.
     pub hardware_decoder: Option<String>,
+    /// Frames that were left out because they came too late.
+    pub dropped_frames: u64,
     /// Why the file, or mpv itself, could not be opened.
     pub error: Option<String>,
 }
@@ -85,6 +89,7 @@ impl Default for PlayerState {
             audio: Vec::new(),
             subtitles: Vec::new(),
             hardware_decoder: None,
+            dropped_frames: 0,
             error: None,
         }
     }
@@ -93,6 +98,8 @@ impl Default for PlayerState {
 /// A message to mpv's thread.
 enum Message {
     Command(Command),
+    /// The window can take frames now: files may be opened.
+    Attached,
     Quit,
 }
 
@@ -116,6 +123,7 @@ impl Shared {
 pub struct Player {
     shared: Arc<Shared>,
     messages: Sender<Message>,
+    render: Option<RenderContext>,
 }
 
 impl Player {
@@ -141,7 +149,7 @@ impl Player {
                 (theirs.wake)();
             }
         });
-        Player { shared, messages }
+        Player { shared, messages, render: None }
     }
 
     /// Passes a command on. Never waits. Commands sent while mpv is loading are done once it runs.
@@ -157,6 +165,47 @@ impl Player {
         }
     }
 
+    /// Whether mpv runs, so [`Player::attach`] can be called.
+    pub fn ready(&self) -> bool {
+        self.shared.mpv.get().is_some()
+    }
+
+    /// Lets mpv draw on the target's device. Files wait until this is done.
+    pub fn attach(&mut self, target: &VideoTarget) -> Result<(), String> {
+        let mpv = *self.shared.mpv.get().ok_or("the video engine is not running yet")?;
+        self.render = None; // (there can be only one at a time)
+        self.render = Some(RenderContext::new(mpv, target, self.shared.wake.clone())?);
+        self.post(Message::Attached);
+        Ok(())
+    }
+
+    /// Whether [`Player::attach`] has been done.
+    pub fn attached(&self) -> bool {
+        self.render.is_some()
+    }
+
+    /// Lets go of the graphics device, before it goes away. The video stops being drawn.
+    pub fn detach(&mut self) {
+        self.render = None;
+    }
+
+    /// Whether there is a new frame to draw. Each frame is announced once.
+    pub fn frame_ready(&self) -> bool {
+        self.render.as_ref().is_some_and(RenderContext::frame_ready)
+    }
+
+    /// Draws the newest frame over the whole target, with black around it where the shapes differ.
+    pub fn render(&mut self, target: &VideoTarget) -> Result<(), String> {
+        self.render.as_ref().map_or(Ok(()), |render| render.render(target))
+    }
+
+    /// Call after the frame drawn by [`Player::render`] was presented.
+    pub fn swapped(&self) {
+        if let Some(render) = &self.render {
+            render.swapped();
+        }
+    }
+
     /// What is playing now.
     pub fn state(&self) -> PlayerState {
         self.shared.state().clone()
@@ -165,6 +214,8 @@ impl Player {
 
 impl Drop for Player {
     fn drop(&mut self) {
+        // (the drawing side has to go before mpv itself)
+        self.detach();
         self.post(Message::Quit);
     }
 }
@@ -183,7 +234,7 @@ fn library() -> Result<PathBuf, String> {
 }
 
 /// The properties that make up [`PlayerState`]. A property's place here is its id in events.
-const OBSERVED: [(&str, Format); 11] = [
+const OBSERVED: [(&str, Format); 13] = [
     ("pause", Format::Flag),
     ("eof-reached", Format::Flag),
     ("time-pos", Format::Double),
@@ -195,6 +246,8 @@ const OBSERVED: [(&str, Format); 11] = [
     ("dheight", Format::Double),
     ("track-list", Format::Node),
     ("hwdec-current", Format::Text),
+    ("frame-drop-count", Format::Double),
+    ("decoder-frame-drop-count", Format::Double),
 ];
 
 /// Loads mpv and runs it until the player is dropped.
@@ -215,6 +268,8 @@ fn control(shared: &Shared, inbox: &Receiver<Message>, output: &[(&str, &str)]) 
         ("idle", "yes"),
         // the last frame stays at the end
         ("keep-open", "yes"),
+        // a frame is announced when it is due, not ahead of time: the window's thread does not wait inside mpv
+        ("video-timing-offset", "0"),
         // subtitles beside the video, when their name starts with the video's
         ("sub-auto", "fuzzy"),
         ("hwdec", "auto"),
@@ -228,10 +283,26 @@ fn control(shared: &Shared, inbox: &Receiver<Message>, output: &[(&str, &str)]) 
     }
     let _ = shared.mpv.set(mpv);
     let mut file = File::default();
+    // Without a window to draw in, mpv would open the video without its picture, so files wait for one.
+    let mut attached = output.contains(&("vo", "null"));
+    let mut waiting = None;
     'run: loop {
         // (first the messages: one may have come before `shared.mpv` was set, with nobody to wake)
         for message in inbox.try_iter() {
+            let message = match message {
+                Message::Attached => {
+                    attached = true;
+                    let Some(open) = waiting.take() else { continue };
+                    Message::Command(open)
+                }
+                Message::Command(open @ Command::Open(_)) if !attached => {
+                    waiting = Some(open);
+                    continue;
+                }
+                other => other,
+            };
             match message {
+                Message::Attached => {}
                 Message::Command(command) => {
                     if let Err(reason) = run(&mpv, shared, &mut file, command) {
                         shared.state().error = Some(reason);
@@ -244,7 +315,10 @@ fn control(shared: &Shared, inbox: &Receiver<Message>, output: &[(&str, &str)]) 
         match mpv.wait() {
             // (nothing here asks mpv to quit. If it does, it is left as it is: the player may still wake it)
             Event::Shutdown => return Err("the video engine stopped".into()),
-            Event::FileLoaded => file.loaded = true,
+            Event::Opening { entry } => file.opening = Some(entry),
+            // (two files opened in a row: the first one's events still come)
+            Event::FileLoaded => file.loaded = file.entry.is_some() && file.opening == file.entry,
+            Event::Playing => file.started = file.loaded,
             // (a file that was replaced before it failed says nothing about the one that replaced it)
             Event::Failed { entry, reason } if Some(entry) == file.entry => shared.state().error = Some(reason),
             Event::Property { id, value } => file.take(id, value),
@@ -259,11 +333,19 @@ fn control(shared: &Shared, inbox: &Receiver<Message>, output: &[(&str, &str)]) 
 }
 
 /// The file mpv has open, as its events describe it.
+///
+/// mpv reports a property only when it changes. A second file of the same size and length reports neither, so the values are
+/// kept from one file to the next, and `loaded` and `started` say when they are the open file's.
 #[derive(Default)]
 struct File {
     /// mpv's number for it, to tell its events from an earlier file's.
     entry: Option<i64>,
+    /// The number of the file its events are about now.
+    opening: Option<i64>,
+    /// Its length and tracks are known.
     loaded: bool,
+    /// Its picture is there.
+    started: bool,
     paused: bool,
     ended: bool,
     position: f64,
@@ -271,15 +353,11 @@ struct File {
     size: (f64, f64),
     tracks: Value,
     hardware_decoder: Option<String>,
+    /// Dropped before showing, and while decoding.
+    dropped: (f64, f64),
     volume: f64,
     muted: bool,
     speed: f64,
-}
-
-impl Default for Value {
-    fn default() -> Value {
-        Value::None
-    }
 }
 
 impl File {
@@ -297,6 +375,8 @@ impl File {
             "dwidth" => self.size.0 = number,
             "dheight" => self.size.1 = number,
             "track-list" => self.tracks = value,
+            "frame-drop-count" => self.dropped.0 = number,
+            "decoder-frame-drop-count" => self.dropped.1 = number,
             "hwdec-current" => self.hardware_decoder = value.text().filter(|name| *name != "no").map(str::to_owned),
             _ => {}
         }
@@ -306,17 +386,21 @@ impl File {
     fn report(&self, state: &mut PlayerState) {
         state.playing = self.loaded && !self.paused && !self.ended;
         state.ended = self.loaded && self.ended;
-        (state.position, state.duration) = (self.position, self.duration);
+        (state.position, state.duration) = if self.loaded { (self.position, self.duration) } else { (0.0, 0.0) };
         (state.volume, state.muted, state.speed) = (self.volume, self.muted, self.speed);
-        state.size = (self.size.0 >= 1.0 && self.size.1 >= 1.0).then_some((self.size.0 as u32, self.size.1 as u32));
+        state.size = (self.started && self.size.0 >= 1.0 && self.size.1 >= 1.0).then_some((self.size.0 as u32, self.size.1 as u32));
         state.audio = self.tracks("audio");
         state.subtitles = self.tracks("sub");
         state.hardware_decoder.clone_from(&self.hardware_decoder);
+        state.dropped_frames = (self.dropped.0 + self.dropped.1) as u64;
     }
 
     /// The tracks of one type.
     fn tracks(&self, kind: &str) -> Vec<Track> {
         let Value::List(tracks) = &self.tracks else { return Vec::new() };
+        if !self.loaded {
+            return Vec::new();
+        }
         let of_kind = tracks.iter().filter(|track| track.get("type").and_then(Value::text) == Some(kind));
         let track = |track: &Value| {
             let id = track.get("id")?.int()?;
@@ -333,8 +417,7 @@ fn run(mpv: &Mpv, shared: &Shared, file: &mut File, command: Command) -> Result<
     let set = |name: &str, value: &str| mpv.command(&["set", name, value]).map(drop);
     match command {
         Command::Open(path) => {
-            // Everything about the file before is forgotten. The settings belong to the player and stay.
-            *file = File { volume: file.volume, muted: file.muted, speed: file.speed, ..File::default() };
+            (file.entry, file.loaded, file.started) = (None, false, false);
             shared.state().error = None;
             file.report(&mut shared.state());
             // (a full path: a relative name could read as an option or an address)
@@ -345,7 +428,11 @@ fn run(mpv: &Mpv, shared: &Shared, file: &mut File, command: Command) -> Result<
             file.entry = opened.get("playlist_entry_id").and_then(Value::int);
             Ok(())
         }
-        Command::Stop => mpv.command(&["stop"]).map(drop),
+        Command::Stop => {
+            (file.entry, file.loaded, file.started) = (None, false, false);
+            file.report(&mut shared.state());
+            mpv.command(&["stop"]).map(drop)
+        }
         Command::TogglePlay if file.ended => {
             mpv.command(&["seek", "0", "absolute+exact"])?;
             set("pause", "no")

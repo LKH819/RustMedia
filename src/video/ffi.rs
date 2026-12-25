@@ -1,10 +1,14 @@
 //! mpv's C interface, loaded while running, and the only code that touches its pointers.
 //!
-//! The declarations follow `mpv/client.h`, client API version 2.
+//! The declarations follow `mpv/client.h`, `render.h` and `render_d3d11.h`, client API version 2.
 
 use std::ffi::{CStr, CString, c_char, c_double, c_int, c_ulong, c_void};
 use std::path::Path;
 use std::ptr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::gpu::VideoTarget;
 
 const FORMAT_NONE: c_int = 0;
 const FORMAT_STRING: c_int = 1;
@@ -17,8 +21,10 @@ const FORMAT_NODE_MAP: c_int = 8;
 
 const EVENT_NONE: c_int = 0;
 const EVENT_SHUTDOWN: c_int = 1;
+const EVENT_START_FILE: c_int = 6;
 const EVENT_END_FILE: c_int = 7;
 const EVENT_FILE_LOADED: c_int = 8;
+const EVENT_PLAYBACK_RESTART: c_int = 21;
 const EVENT_PROPERTY_CHANGE: c_int = 22;
 
 const END_FILE_REASON_ERROR: c_int = 4;
@@ -113,12 +119,19 @@ functions! {
     observe_property: fn(*mut RawHandle, u64, *const c_char, c_int) -> c_int;
     wait_event: fn(*mut RawHandle, c_double) -> *mut RawEvent;
     wakeup: fn(*mut RawHandle);
+    render_context_create: fn(*mut *mut RawRender, *mut RawHandle, *mut RawParam) -> c_int;
+    render_context_set_update_callback: fn(*mut RawRender, Option<unsafe extern "C" fn(*mut c_void)>, *mut c_void);
+    render_context_update: fn(*mut RawRender) -> u64;
+    render_context_render: fn(*mut RawRender, *mut RawParam) -> c_int;
+    render_context_report_swap: fn(*mut RawRender);
+    render_context_free: fn(*mut RawRender);
 }
 
 /// A property's value, copied out of mpv.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub enum Value {
     /// mpv has no value now, such as the length of nothing.
+    #[default]
     None,
     Flag(bool),
     Int(i64),
@@ -175,8 +188,12 @@ pub enum Event {
     None,
     /// mpv is quitting.
     Shutdown,
+    /// mpv begins opening the file with this playlist entry.
+    Opening { entry: i64 },
     /// The file is open and its tracks are known.
     FileLoaded,
+    /// Playback started, or went on after a jump: the picture is the open file's now.
+    Playing,
     /// A file could not be played, with its playlist entry and the reason.
     Failed { entry: i64, reason: String },
     /// An observed property changed.
@@ -325,7 +342,10 @@ impl Mpv {
             match event.event_id {
                 EVENT_NONE => Event::None,
                 EVENT_SHUTDOWN => Event::Shutdown,
+                // (mpv_event_start_file is the entry's number and nothing else)
+                EVENT_START_FILE => Event::Opening { entry: *event.data.cast::<i64>() },
                 EVENT_FILE_LOADED => Event::FileLoaded,
+                EVENT_PLAYBACK_RESTART => Event::Playing,
                 EVENT_END_FILE => {
                     let end = &*event.data.cast::<RawEndFile>();
                     if end.reason != END_FILE_REASON_ERROR {
@@ -362,5 +382,114 @@ impl Mpv {
     pub unsafe fn destroy(self) {
         // SAFETY: the caller's promise.
         unsafe { (self.functions.terminate_destroy)(self.handle) }
+    }
+}
+
+const RENDER_PARAM_API_TYPE: c_int = 1;
+const RENDER_PARAM_BLOCK_FOR_TARGET_TIME: c_int = 12;
+const RENDER_PARAM_D3D11_INIT_PARAMS: c_int = 21;
+const RENDER_PARAM_D3D11_FBO: c_int = 22;
+const RENDER_UPDATE_FRAME: u64 = 1;
+
+#[repr(C)]
+struct RawRender {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+struct RawParam {
+    kind: c_int,
+    data: *mut c_void,
+}
+
+/// Both of render_d3d11.h's structures: one pointer, the device or the texture.
+#[repr(C)]
+struct RawD3d11 {
+    object: *mut c_void,
+}
+
+/// The end of a parameter list.
+const LAST_PARAM: RawParam = RawParam { kind: 0, data: ptr::null_mut() };
+
+/// What mpv's update callback needs.
+struct OnUpdate {
+    pending: AtomicBool,
+    wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+/// Called by mpv, from any thread, when there is a new frame. It must not call mpv.
+unsafe extern "C" fn on_update(context: *mut c_void) {
+    // SAFETY: `RenderContext` keeps the box alive for as long as this callback is set.
+    let on_update = unsafe { &*context.cast::<OnUpdate>() };
+    on_update.pending.store(true, Ordering::Release);
+    (on_update.wake)();
+}
+
+/// mpv's drawing side, on one graphics device. Used on the window's thread only.
+pub struct RenderContext {
+    mpv: Mpv,
+    raw: *mut RawRender,
+    on_update: Box<OnUpdate>,
+}
+
+impl RenderContext {
+    /// Prepares mpv to draw on the target's device. Needed before the first file is opened. `wake` is called when there is
+    /// a new frame.
+    pub fn new(mpv: Mpv, target: &VideoTarget, wake: Arc<dyn Fn() + Send + Sync>) -> Result<RenderContext, String> {
+        let VideoTarget::D3d11 { device, .. } = *target;
+        let on_update_data = Box::new(OnUpdate { pending: AtomicBool::new(false), wake });
+        let mut init = RawD3d11 { object: device };
+        let mut params = [
+            RawParam { kind: RENDER_PARAM_API_TYPE, data: c"d3d11".as_ptr().cast_mut().cast() },
+            RawParam { kind: RENDER_PARAM_D3D11_INIT_PARAMS, data: (&raw mut init).cast() },
+            LAST_PARAM,
+        ];
+        let mut raw = ptr::null_mut();
+        // SAFETY: the parameters outlive the call, and mpv keeps its own reference to the device.
+        unsafe {
+            mpv.check((mpv.functions.render_context_create)(&mut raw, mpv.handle, params.as_mut_ptr()))
+                .map_err(|e| format!("the video engine cannot draw here: {e}"))?;
+            let data = (&raw const *on_update_data).cast_mut().cast();
+            (mpv.functions.render_context_set_update_callback)(raw, Some(on_update), data);
+        }
+        Ok(RenderContext { mpv, raw, on_update: on_update_data })
+    }
+
+    /// Whether a frame waits to be drawn that was not there at the last call.
+    pub fn frame_ready(&self) -> bool {
+        // SAFETY: the context is alive.
+        self.on_update.pending.swap(false, Ordering::AcqRel)
+            && unsafe { (self.mpv.functions.render_context_update)(self.raw) } & RENDER_UPDATE_FRAME != 0
+    }
+
+    /// Draws the newest frame over the whole target. Does not wait for the frame's time: `video-timing-offset` is 0, so mpv
+    /// announces a frame when it is due.
+    pub fn render(&self, target: &VideoTarget) -> Result<(), String> {
+        let VideoTarget::D3d11 { texture, .. } = *target;
+        let mut surface = RawD3d11 { object: texture };
+        let mut block: c_int = 0;
+        let mut params = [
+            RawParam { kind: RENDER_PARAM_D3D11_FBO, data: (&raw mut surface).cast() },
+            RawParam { kind: RENDER_PARAM_BLOCK_FOR_TARGET_TIME, data: (&raw mut block).cast() },
+            LAST_PARAM,
+        ];
+        // SAFETY: the parameters and the texture outlive the call, and mpv keeps no reference to the texture.
+        self.mpv.check(unsafe { (self.mpv.functions.render_context_render)(self.raw, params.as_mut_ptr()) })
+    }
+
+    /// Tells mpv that the frame it drew is on screen now, which helps its timing.
+    pub fn swapped(&self) {
+        // SAFETY: the context is alive.
+        unsafe { (self.mpv.functions.render_context_report_swap)(self.raw) }
+    }
+}
+
+impl Drop for RenderContext {
+    fn drop(&mut self) {
+        // SAFETY: the callback is taken away first, so its data can go with `self`.
+        unsafe {
+            (self.mpv.functions.render_context_set_update_callback)(self.raw, None, ptr::null_mut());
+            (self.mpv.functions.render_context_free)(self.raw);
+        }
     }
 }

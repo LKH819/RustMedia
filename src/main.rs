@@ -3,6 +3,7 @@
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use rustmedia::app::{self, Options};
 
@@ -14,6 +15,11 @@ fn options(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Options, St
         match arg.to_str() {
             Some("--timings") => options.timings = true,
             Some("--exit-after-first-frame") => options.exit_after_first_frame = true,
+            Some("--mute") => options.mute = true,
+            Some("--exit-after") => {
+                let seconds = args.next().and_then(|s| s.to_str()?.parse().ok()).filter(|s: &f64| (0.0..1e6).contains(s));
+                options.exit_after = Some(Duration::from_secs_f64(seconds.ok_or("--exit-after needs a number of seconds")?));
+            }
             Some("--then") => options.then = Some(args.next().map(PathBuf::from).ok_or("--then needs a file")?),
             Some(other) if other.starts_with("--") => return Err(format!("unknown option {other}")),
             _ => options.file = Some(PathBuf::from(arg)),
