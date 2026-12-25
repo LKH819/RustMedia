@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use egui::{Align2, Area, Color32, Context, FontId, Id, Order, Pos2, Rect, Response, Role, Sense, Stroke, Ui, Vec2, WidgetInfo, pos2, vec2};
 
 use crate::actions::Action;
+use crate::settings::{Choice, Settings, Visitor};
 use crate::video::{PlayerState, Track};
 
 /// The title bar's height, in points.
@@ -31,6 +32,8 @@ pub struct UiModel<'a> {
     pub image: Option<((u32, u32), f32)>,
     pub video: Option<&'a PlayerState>,
     pub error: Option<&'a str>,
+    /// The settings, while their panel is open, and why the last change could not be saved.
+    pub settings: Option<(Settings, Option<&'a str>)>,
     /// There is no window's edge or title to use, but a whole screen.
     pub fullscreen: bool,
     /// Of the title bar and controls. Messages always show.
@@ -95,6 +98,9 @@ pub fn draw(ctx: &Context, model: &UiModel) -> Vec<Action> {
             controls(ctx, screen, model, video, &mut actions);
         }
     }
+    if let Some((settings, error)) = model.settings {
+        settings_panel(ctx, screen, settings, error, &mut actions);
+    }
     actions
 }
 
@@ -120,7 +126,7 @@ fn message(ctx: &Context, screen: Rect, headline: &str, text: &str) {
 fn title_bar(ctx: &Context, screen: Rect, model: &UiModel, actions: &mut Vec<Action>) {
     // Not interactable: between the buttons, a press goes through to the window, which moves with it.
     let bar = Rect::from_min_size(screen.min, vec2(screen.width(), TITLE_HEIGHT));
-    let buttons = Rect::from_min_max(pos2(bar.right() - 3.0 * 46.0, bar.top()), bar.max);
+    let buttons = Rect::from_min_max(pos2(bar.right() - 4.0 * 46.0, bar.top()), bar.max);
     Area::new(Id::unique("title")).order(Order::Middle).interactable(false).fixed_pos(bar.min).show(ctx, |ui| {
         ui.set_opacity(model.opacity);
         let painter = ui.painter();
@@ -143,6 +149,9 @@ fn title_bar(ctx: &Context, screen: Rect, model: &UiModel, actions: &mut Vec<Act
         ui.spacing_mut().item_spacing = Vec2::ZERO;
         ui.horizontal(|ui| {
             let size = vec2(46.0, TITLE_HEIGHT);
+            if icon(ui, "Settings", size, gear) {
+                actions.push(Action::ToggleSettings);
+            }
             if icon(ui, "Minimize", size, dash) {
                 actions.push(Action::Minimize);
             }
@@ -153,15 +162,64 @@ fn title_bar(ctx: &Context, screen: Rect, model: &UiModel, actions: &mut Vec<Act
             } else if icon(ui, "Maximize", size, |ui, r, stroke| _ = ui.painter().rect_stroke(r, 0.0, stroke, egui::StrokeKind::Middle)) {
                 actions.push(Action::ToggleMaximize);
             }
-            let cross = |ui: &Ui, r: Rect, stroke| {
-                ui.painter().line_segment([r.left_top(), r.right_bottom()], stroke);
-                ui.painter().line_segment([r.right_top(), r.left_bottom()], stroke);
-            };
             if icon(ui, "Close", size, cross) {
                 actions.push(Action::Close);
             }
         });
     });
+}
+
+/// The panel with everything that can be set. It is above the controls, whose layer is below this one's.
+fn settings_panel(ctx: &Context, screen: Rect, settings: Settings, error: Option<&str>, actions: &mut Vec<Action>) {
+    struct Rows<'a>(&'a mut Ui);
+    impl Visitor for Rows<'_> {
+        fn setting<T: Choice>(&mut self, key: &str, name: &str, offered: &[T], value: &mut T) {
+            let label = self.0.label(egui::RichText::new(name).size(14.0).color(TEXT));
+            let list = egui::ComboBox::from_id_salt(key).width(190.0).height(260.0);
+            let list = list.selected_text(egui::RichText::new(value.label()).size(14.0)).show_ui(self.0, |ui| {
+                for choice in offered {
+                    ui.selectable_value(value, *choice, egui::RichText::new(choice.label()).size(14.0));
+                }
+            });
+            list.response.labelled_by(label.id);
+            self.0.end_row();
+        }
+    }
+    let mut wanted = settings;
+    // At the right, below its button, and never higher than the window.
+    let width = 340.0_f32.min(screen.width() - 16.0);
+    let place = pos2(screen.right() - width - 8.0, screen.top() + TITLE_HEIGHT + 4.0);
+    let height = (screen.bottom() - place.y - 8.0).max(60.0);
+    Area::new(Id::unique("settings")).order(Order::Foreground).fixed_pos(place).constrain(false).show(ctx, |ui| {
+        let frame = egui::Frame::new().fill(Color32::from_gray(32)).stroke(Stroke::new(1.0, Color32::from_gray(70))).corner_radius(6.0);
+        frame.inner_margin(12.0).show(ui, |ui| {
+            ui.set_width(width - 26.0);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Settings").size(16.0).color(TEXT));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if icon(ui, "Close settings", vec2(28.0, 24.0), cross) {
+                        actions.push(Action::ToggleSettings);
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            egui::ScrollArea::vertical().max_height((height - 62.0).max(40.0)).show(ui, |ui| {
+                ui.set_width(width - 26.0);
+                egui::Grid::new("settings rows").num_columns(2).spacing(vec2(16.0, 8.0)).show(ui, |ui| wanted.visit(&mut Rows(ui)));
+                ui.add_space(10.0);
+                if ui.button(egui::RichText::new("Reset to defaults").size(14.0)).clicked() {
+                    wanted = Settings::default();
+                }
+                if let Some(error) = error {
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new(format!("Not saved: {error}")).size(13.0).color(Color32::from_rgb(255, 140, 120)));
+                }
+            });
+        });
+    });
+    if wanted != settings {
+        actions.push(Action::ChangeSettings(wanted));
+    }
 }
 
 /// What stands beside the name: 6000 x 4000, 38%, 12 / 340.
@@ -180,7 +238,7 @@ fn details(model: &UiModel) -> String {
 fn controls(ctx: &Context, screen: Rect, model: &UiModel, video: &PlayerState, actions: &mut Vec<Action>) {
     let bar = Rect::from_min_max(pos2(screen.left(), screen.bottom() - CONTROLS_HEIGHT), screen.max);
     // (egui moves an area up whose size it does not know yet. This one's is known, and the picture above it has to stay free)
-    let area = Area::new(Id::unique("controls")).order(Order::Foreground).fixed_pos(bar.min).constrain(false).default_size(bar.size());
+    let area = Area::new(Id::unique("controls")).order(Order::Middle).fixed_pos(bar.min).constrain(false).default_size(bar.size());
     area.show(ctx, |ui| {
         ui.set_opacity(model.opacity);
         // The whole bar is the controls': a click beside a button does not pause.
@@ -321,6 +379,21 @@ fn dash(ui: &Ui, r: Rect, stroke: Stroke) {
     ui.painter().hline(r.x_range(), r.center().y, stroke);
 }
 
+fn cross(ui: &Ui, r: Rect, stroke: Stroke) {
+    ui.painter().line_segment([r.left_top(), r.right_bottom()], stroke);
+    ui.painter().line_segment([r.right_top(), r.left_bottom()], stroke);
+}
+
+fn gear(ui: &Ui, r: Rect, stroke: Stroke) {
+    let (middle, radius) = (r.center(), r.width() / 2.0);
+    ui.painter().circle_stroke(middle, radius * 0.68, stroke);
+    ui.painter().circle_filled(middle, radius * 0.22, stroke.color);
+    for tooth in 0..8 {
+        let way = Vec2::angled(tooth as f32 * std::f32::consts::TAU / 8.0);
+        ui.painter().line_segment([middle + way * radius * 0.75, middle + way * radius * 1.15], Stroke::new(2.2, stroke.color));
+    }
+}
+
 /// Two arrows on a diagonal: apart to fill the screen, or together to leave it.
 fn arrows(apart: bool) -> impl Fn(&Ui, Rect, Stroke) {
     move |ui, r, stroke| {
@@ -382,7 +455,7 @@ mod tests {
 
     fn model<'a>(video: Option<&'a PlayerState>) -> UiModel<'a> {
         let image = video.is_none().then_some(((6000, 4000), 0.38));
-        UiModel { name: "a file", position: Some((12, 340)), image, video, error: None, fullscreen: false, opacity: 1.0 }
+        UiModel { name: "a file", position: Some((12, 340)), image, video, error: None, settings: None, fullscreen: false, opacity: 1.0 }
     }
 
     /// Draws twice, as egui needs to know its layout, and returns the names a screen reader gets, with the actions.
@@ -447,6 +520,31 @@ mod tests {
         run(&ctx, &model(Some(&video)), click(&names, "Subtitles"));
         let (names, _) = run(&ctx, &model(Some(&video)), Vec::new());
         assert_eq!(run(&ctx, &model(Some(&video)), click(&names, "Off")).1, [Action::SelectSubtitle(None)]);
+    }
+
+    #[test]
+    fn the_panel_shows_every_setting_and_changes_it() {
+        use crate::settings::{Press, Turn};
+        let ctx = Context::default();
+        let (names, _) = run(&ctx, &model(None), Vec::new());
+        assert_eq!(run(&ctx, &model(None), click(&names, "Settings")).1, [Action::ToggleSettings]);
+        let open = |settings| UiModel { settings: Some((settings, None)), ..model(None) };
+        let now = Settings { double_click: Press::Mute, ..Settings::default() };
+        let (names, _) = run(&ctx, &open(now), Vec::new());
+        for name in ["Click", "Double-click", "Middle-click", "Scroll", "Ctrl + scroll", "Side buttons", "Mute"] {
+            assert!(names.iter().any(|(other, _)| other == name), "no {name}: {names:?}");
+        }
+        // Its list opens, and a choice in it is the new setting.
+        run(&ctx, &open(now), click(&names, "Zoom"));
+        let (names, _) = run(&ctx, &open(now), Vec::new());
+        let changed = Settings { ctrl_scroll: Turn::Jump, ..now };
+        assert_eq!(run(&ctx, &open(now), click(&names, "Jump 5 seconds")).1, [Action::ChangeSettings(changed)]);
+        let (names, _) = run(&ctx, &open(now), Vec::new());
+        assert_eq!(run(&ctx, &open(now), click(&names, "Reset to defaults")).1, [Action::ChangeSettings(Settings::default())]);
+        assert_eq!(run(&ctx, &open(now), click(&names, "Close settings")).1, [Action::ToggleSettings]);
+        let failed = UiModel { settings: Some((now, Some("the disk is full"))), ..model(None) };
+        let (names, _) = run(&ctx, &failed, Vec::new());
+        assert!(names.iter().any(|(name, _)| name.contains("the disk is full")), "{names:?}");
     }
 
     #[test]

@@ -3,6 +3,7 @@
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 
 use crate::media::MediaKind;
+use crate::settings::Settings;
 
 /// Something to do. Keys, the mouse and the controls all end up here.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -13,6 +14,8 @@ pub enum Action {
     Zoom { steps: f32, at: Option<(f32, f32)> },
     Fit,
     ActualSize,
+    /// The whole picture, or its actual size with the place `at` staying where it is.
+    ToggleFit { at: (f32, f32) },
     /// Clockwise quarter turns.
     Rotate(i32),
     TogglePlay,
@@ -36,10 +39,13 @@ pub enum Action {
     Minimize,
     ToggleMaximize,
     Close,
+    /// Opens or closes the settings panel.
+    ToggleSettings,
+    ChangeSettings(Settings),
 }
 
-/// One press of Shift + Left or Right, in seconds.
-const SEEK_STEP: f64 = 5.0;
+/// One press of Shift + Left or Right, or one jump with the mouse, in seconds.
+pub const SEEK_STEP: f64 = 5.0;
 /// One press of Up or Down, or one notch of the wheel, of 100.
 pub const VOLUME_STEP: f64 = 5.0;
 
@@ -56,6 +62,9 @@ pub fn action_for_key(key: &Key, modifiers: ModifiersState, kind: MediaKind) -> 
             _ => {}
         },
         _ => {}
+    }
+    if modifiers == ModifiersState::CONTROL && matches!(key, Key::Character(typed) if typed == ",") {
+        return Some(Action::ToggleSettings);
     }
     if modifiers.control_key() || modifiers.alt_key() || modifiers.super_key() {
         return None;
@@ -126,6 +135,8 @@ mod tests {
         check(typed("s"), NONE, None, Some(NextSubtitle));
         check(typed("m"), NONE, None, Some(ToggleMute));
         check(named(NamedKey::Escape), NONE, Some(Back), Some(Back));
+        check(typed(","), ModifiersState::CONTROL, Some(ToggleSettings), Some(ToggleSettings));
+        check(typed(","), NONE, None, None);
     }
 
     #[test]

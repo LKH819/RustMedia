@@ -43,6 +43,8 @@ pub fn initial_window_size(media: (u32, u32), screen: (u32, u32), scale: f64) ->
 pub struct View {
     image: (u32, u32),
     window: (u32, u32),
+    /// Fitted, it fills the window even if it is smaller. mpv does that with a video.
+    fills: bool,
     /// Clockwise quarter turns, 0 to 3.
     turns: i32,
     /// `None` while the picture is fitted, so it stays fitted when the window changes.
@@ -54,7 +56,12 @@ pub struct View {
 impl View {
     /// A picture fitted into a window.
     pub fn new(image: (u32, u32), window: (u32, u32)) -> View {
-        View { image, window, turns: 0, zoomed: None, offset: (0.0, 0.0) }
+        View { image, window, fills: false, turns: 0, zoomed: None, offset: (0.0, 0.0) }
+    }
+
+    /// The same for a video, which is enlarged to fill the window.
+    pub fn filling(image: (u32, u32), window: (u32, u32)) -> View {
+        View { fills: true, ..View::new(image, window) }
     }
 
     /// The picture's size as it is turned now.
@@ -64,7 +71,12 @@ impl View {
 
     /// The scale at which the whole picture is seen.
     fn fitted(&self) -> f32 {
-        fit_scale(self.turned(), self.window) as f32
+        let (image, window) = (self.turned(), self.window);
+        if !self.fills {
+            return fit_scale(image, window) as f32;
+        }
+        let ratio = |image: u32, window: u32| window.max(1) as f32 / image.max(1) as f32;
+        ratio(image.0, window.0).min(ratio(image.1, window.1))
     }
 
     /// Whether the whole picture is fitted into the window.
@@ -90,8 +102,17 @@ impl View {
 
     /// Zooms by a number of steps, out when negative. The picture's point at `at` stays where it is.
     pub fn zoom(&mut self, steps: f32, at: (f32, f32)) {
-        let old = self.scale();
-        let new = (old * STEP.powf(steps)).clamp(self.fitted(), MAX_SCALE);
+        self.scale_to(self.scale() * STEP.powf(steps), at);
+    }
+
+    /// Between the whole picture and one picture pixel for one screen pixel. The point at `at` stays where it is.
+    pub fn toggle_fit(&mut self, at: (f32, f32)) {
+        if self.is_fit() { self.scale_to(1.0, at) } else { self.fit() }
+    }
+
+    fn scale_to(&mut self, scale: f32, at: (f32, f32)) {
+        let (old, fitted) = (self.scale(), self.fitted());
+        let new = scale.clamp(fitted, MAX_SCALE.max(fitted));
         // The distance from `at` to the picture's middle grows as the picture does.
         let keep = |at: f32, window: u32, offset: f32| {
             let at = at - window as f32 / 2.0;
@@ -99,6 +120,13 @@ impl View {
         };
         self.offset = (keep(at.0, self.window.0, self.offset.0), keep(at.1, self.window.1, self.offset.1));
         self.settle(Some(new));
+    }
+
+    /// The place in mpv's terms: the enlargement from fitted, as a power of two, and how far the picture's middle is from the
+    /// window's, as a part of the picture's size.
+    pub fn for_mpv(&self) -> (f32, f32, f32) {
+        let ((w, h), scale) = (self.turned(), self.scale());
+        ((scale / self.fitted()).log2(), self.offset.0 / (w.max(1) as f32 * scale), self.offset.1 / (h.max(1) as f32 * scale))
     }
 
     /// Shows the whole picture.
@@ -229,6 +257,33 @@ mod tests {
         assert!(view.is_fit());
         view.zoom(500.0, (0.0, 0.0));
         assert_eq!(view.scale(), 32.0);
+    }
+
+    #[test]
+    fn a_video_fills_the_window_and_zooms_from_there() {
+        let mut view = View::filling((320, 180), (1280, 720));
+        assert_eq!((view.scale(), view.for_mpv()), (4.0, (0.0, 0.0, 0.0)));
+        view.zoom(-3.0, (0.0, 0.0));
+        assert!(view.is_fit(), "it never gets smaller than the window");
+        view.zoom(2.0, (0.0, 0.0));
+        let (zoom, x, y) = view.for_mpv();
+        assert!((zoom - 1.44f32.log2()).abs() < 1e-4);
+        // The window's corner is still the video's: half of what does not fit is on each side.
+        let part = (1.44 - 1.0) / 2.0 / 1.44;
+        assert!((x - part).abs() < 1e-4 && (y - part).abs() < 1e-4, "{x} {y}");
+        // Tiny videos are enlarged more than anything can be zoomed.
+        let mut tiny = View::filling((16, 16), (3840, 2160));
+        tiny.zoom(1.0, (0.0, 0.0));
+        assert!(tiny.is_fit());
+    }
+
+    #[test]
+    fn fit_and_actual_size_take_turns() {
+        let mut view = View::new((4000, 2000), (1000, 1000));
+        view.toggle_fit((500.0, 500.0));
+        assert_eq!(view.scale(), 1.0);
+        view.toggle_fit((500.0, 500.0));
+        assert!(view.is_fit());
     }
 
     #[test]

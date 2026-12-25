@@ -33,7 +33,20 @@ A file can also be dropped on the window.
 | F | fullscreen | fullscreen |
 | Esc | leave fullscreen, then close | leave fullscreen, then close |
 
-With the mouse: the wheel zooms an image and changes a video's volume. A click plays or pauses, a double-click is fullscreen.
+Ctrl + , opens the settings.
+
+With the mouse, the same for images and videos. The gear in the title bar changes any of it:
+
+| Mouse | At first | Can also be |
+|---|---|---|
+| Click | play or pause | nothing |
+| Double-click | fullscreen | fit / actual size, play or pause, next file, mute, close, nothing |
+| Middle-click | fit / actual size | the same as a double-click |
+| Scroll | previous, next file | zoom, volume, jump 5 seconds, nothing |
+| Ctrl + scroll | zoom | the same as scrolling |
+| Side buttons | previous, next file | jump 5 seconds, nothing |
+
+A zoomed picture or video is moved by dragging it. The choices are kept in `%APPDATA%\RustMedia\settings.toml`.
 Dragging moves a zoomed image, and otherwise the window.
 
 ## Speed
@@ -68,8 +81,9 @@ only needs `rustmedia.exe` and `libmpv-2.dll` side by side; without the second o
 
 ## What it reads and writes
 
-It never changes your files, uses no network, and reports nothing to anyone. The only thing it writes is mpv's translated
-graphics code, about 60 KB in `%LOCALAPPDATA%\RustMedia\shaders`, so that later starts are faster. It can be deleted at any time.
+It never changes your files, uses no network, and reports nothing to anyone. It writes two things:
+your settings, in `%APPDATA%\RustMedia\settings.toml`, once you change one, and mpv's translated graphics code, about 60 KB in
+`%LOCALAPPDATA%\RustMedia\shaders`, so that later starts are faster. Both can be deleted at any time.
 
 ## mpv
 

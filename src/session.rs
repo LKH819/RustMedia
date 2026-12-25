@@ -146,6 +146,8 @@ pub struct Session {
     refit_at: Option<Instant>,
     /// mpv got the file because nothing else could read it. It may be an image or a video.
     last_try: bool,
+    /// Where the video is in the window. Made when it is first zoomed.
+    video_view: Option<View>,
     last_seek: Option<Instant>,
     // These belong to the person, not to a file or to mpv, so they are kept here.
     volume: f64,
@@ -166,6 +168,7 @@ impl Session {
             window,
             refit_at: None,
             last_try: false,
+            video_view: None,
             last_seek: None,
             volume: 100.0,
             muted: false,
@@ -188,6 +191,7 @@ impl Session {
         mark("requested");
         let by_player = kind_by_name(&path) == Some(MediaKind::Video);
         self.refit_at = None;
+        self.video_view = None;
         self.opening = Some(Opening { path: path.clone(), since: now, by_player, first_error: None });
         if by_player {
             self.play(path);
@@ -340,8 +344,9 @@ impl Session {
                     self.start(path, now);
                 }
             }
-            Action::Zoom { .. } | Action::Fit | Action::ActualSize | Action::Rotate(_) => self.change_view(action, now),
+            Action::Zoom { .. } | Action::Fit | Action::ActualSize | Action::ToggleFit { .. } | Action::Rotate(_) => self.change_view(action, now),
             Action::ToggleFullscreen | Action::Back | Action::Minimize | Action::ToggleMaximize | Action::Close => return false,
+            Action::ToggleSettings | Action::ChangeSettings(_) => return false,
             _ => self.control_player(action, now),
         }
         true
@@ -349,18 +354,59 @@ impl Session {
 
     fn change_view(&mut self, action: Action, now: Instant) {
         let middle = (self.window.0 as f32 / 2.0, self.window.1 as f32 / 2.0);
-        let Shown::Image(image) = &mut self.shown else { return };
+        let Some(view) = self.view() else { return };
         match action {
-            Action::Zoom { steps, at } => image.view.zoom(steps, at.unwrap_or(middle)),
-            Action::Fit => image.view.fit(),
-            Action::ActualSize => image.view.actual_size(),
+            Action::Zoom { steps, at } => view.zoom(steps, at.unwrap_or(middle)),
+            Action::Fit => view.fit(),
+            Action::ActualSize => view.actual_size(),
+            Action::ToggleFit { at } => view.toggle_fit(at),
             Action::Rotate(turns) => {
+                let Shown::Image(image) = &mut self.shown else { return };
                 image.view.rotate(turns);
                 // (turned, it has another room)
                 self.refit_at = Some(now);
             }
             _ => {}
         }
+        self.place_video();
+    }
+
+    /// Where the open picture or video is in the window. `None` while there is none, or its size is not known.
+    fn view(&mut self) -> Option<&mut View> {
+        match &mut self.shown {
+            Shown::Image(image) => Some(&mut image.view),
+            // (while the next file opens, mpv is no longer at this one)
+            Shown::Video { .. } if self.opening.is_none() => {
+                if self.video_view.is_none() {
+                    let size = self.player.as_ref()?.state().size?;
+                    self.video_view = Some(View::filling(size, self.window));
+                }
+                self.video_view.as_mut()
+            }
+            _ => None,
+        }
+    }
+
+    /// Tells mpv where the video is, if it was ever moved.
+    fn place_video(&self) {
+        if let (Some(view), Some(player), Shown::Video { .. }) = (&self.video_view, &self.player, &self.shown) {
+            let (zoom, x, y) = view.for_mpv();
+            player.send(Command::SetZoom(zoom, x, y));
+        }
+    }
+
+    /// Whether the open picture or video is larger than the window shows, so it can be moved.
+    pub fn zoomed(&self) -> bool {
+        match &self.shown {
+            Shown::Image(image) => !image.view.is_fit(),
+            Shown::Video { .. } => self.video_view.as_ref().is_some_and(|view| !view.is_fit()),
+            _ => false,
+        }
+    }
+
+    /// mpv opened the video again, which shows the whole of it.
+    pub fn video_reopened(&mut self) {
+        self.video_view = None;
     }
 
     fn control_player(&mut self, action: Action, now: Instant) {
@@ -427,6 +473,10 @@ impl Session {
         if let Shown::Image(image) = &mut self.shown {
             image.view.set_window(window);
         }
+        if let Some(view) = &mut self.video_view {
+            view.set_window(window);
+            self.place_video();
+        }
         self.refit_at = Some(now + REFIT_AFTER);
     }
 
@@ -450,10 +500,11 @@ impl Session {
         &self.shown
     }
 
-    /// Moves the image that is shown by a distance on the screen.
+    /// Moves the picture or video that is shown by a distance on the screen.
     pub fn pan(&mut self, dx: f32, dy: f32) {
-        if let Shown::Image(image) = &mut self.shown {
-            image.view.pan(dx, dy);
+        if let Some(view) = self.view() {
+            view.pan(dx, dy);
+            self.place_video();
         }
     }
 
@@ -772,5 +823,31 @@ mod tests {
         assert!(matches!(session.shown, Shown::Error(_)) && !session.needs_player());
         act(&mut session, Action::Next);
         wait_for(&mut session, "other image", image_named("3.jpg"));
+    }
+
+    #[test]
+    fn a_video_zooms_like_an_image_and_the_next_file_starts_whole() {
+        let (mut session, dir) = session(&[("clip.mp4", "1.mp4"), ("clip.mp4", "2.mp4"), ("photo.jpg", "3.jpg")]);
+        session.open(&dir.path().join("1.mp4"), Instant::now());
+        // (while the computer is busy, mpv may say that it plays before it says how large the picture is)
+        wait_for(&mut session, "video", |s| playing(s) && state(s).size.is_some());
+        assert!(!session.zoomed());
+        act(&mut session, Action::Zoom { steps: 3.0, at: Some((0.0, 0.0)) });
+        assert!(session.zoomed());
+        let before = session.video_view.as_ref().unwrap().for_mpv();
+        session.pan(-50.0, 0.0);
+        assert!(session.video_view.as_ref().unwrap().for_mpv().1 < before.1);
+        act(&mut session, Action::ToggleFit { at: (0.0, 0.0) });
+        assert!(!session.zoomed());
+        act(&mut session, Action::Zoom { steps: 3.0, at: None });
+        act(&mut session, Action::Next);
+        wait_for(&mut session, "other video", playing);
+        assert!(!session.zoomed());
+        act(&mut session, Action::Next);
+        wait_for(&mut session, "image", image_named("3.jpg"));
+        assert!(!session.zoomed());
+        // What makes no sense for an image does nothing.
+        act(&mut session, Action::VolumeBy(-5.0));
+        assert_eq!(session.volume, 100.0);
     }
 }

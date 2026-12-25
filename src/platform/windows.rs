@@ -38,6 +38,12 @@ pub fn cache_folder() -> Option<PathBuf> {
     local.is_absolute().then(|| local.join("RustMedia"))
 }
 
+/// Where the person's settings are kept. `None` if Windows does not say.
+pub fn settings_file() -> Option<PathBuf> {
+    let roaming = PathBuf::from(std::env::var_os("APPDATA")?);
+    roaming.is_absolute().then(|| roaming.join("RustMedia").join("settings.toml"))
+}
+
 /// How long ago this process was created. Zero if Windows does not say.
 pub fn process_age() -> Duration {
     let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);

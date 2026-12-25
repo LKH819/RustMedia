@@ -42,6 +42,8 @@ pub enum Command {
     SelectAudio(i64),
     /// Shows the subtitle track with this [`Track::id`], or none.
     SelectSubtitle(Option<i64>),
+    /// Enlarges and moves the picture, as [`crate::view::View::for_mpv`] says it. The next file starts without.
+    SetZoom(f32, f32, f32),
 }
 
 /// An audio or subtitle track.
@@ -318,6 +320,7 @@ fn control(shared: &Shared, inbox: &Receiver<Message>, output: &[(&str, String)]
         // subtitles beside the video, when their name starts with the video's
         ("sub-auto", "fuzzy"),
         ("hwdec", "auto"),
+        ("reset-on-next-file", "video-zoom,video-pan-x,video-pan-y"),
         // an image stays (mpv gets the ones that no image decoder could read)
         ("image-display-duration", "inf"),
     ];
@@ -548,6 +551,11 @@ fn run(mpv: &Mpv, shared: &Shared, file: &mut File, command: Command) -> Result<
         Command::SetVolume(volume) => set("volume", &volume.clamp(0.0, 100.0).to_string()),
         Command::SetMute(muted) => set("mute", if muted { "yes" } else { "no" }),
         Command::SetSpeed(speed) => set("speed", &speed.to_string()),
+        Command::SetZoom(zoom, x, y) => {
+            set("video-zoom", &zoom.to_string())?;
+            set("video-pan-x", &x.to_string())?;
+            set("video-pan-y", &y.to_string())
+        }
         Command::SelectAudio(id) => set("aid", &id.to_string()),
         Command::SelectSubtitle(id) => set("sid", &id.map_or("no".into(), |id| id.to_string())),
     }

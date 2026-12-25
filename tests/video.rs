@@ -272,3 +272,50 @@ fn a_video_that_was_left_before_mpv_was_ready_does_not_play() {
     let state = player.state();
     assert!(state.path.is_none() && !state.playing, "{state:?}");
 }
+
+#[test]
+fn a_video_is_zoomed_and_moved_and_the_next_one_is_whole_again() {
+    let window = common::HiddenWindow::new(320, 180);
+    let mut gpu = window.gpu();
+    let mut player = Player::load_for_tests(false, Arc::new(|| {}));
+    let white = gpu.create_texture(1, 1, &[255; 4], false).unwrap();
+    // Draws until the picture is as it should be. Also while paused: mpv has to draw it anew by itself.
+    let mut until = |player: &mut Player, what: &str, done: &dyn Fn(&[u8]) -> bool| {
+        let start = Instant::now();
+        loop {
+            assert!(start.elapsed() < Duration::from_secs(10), "no {what}: {:?}", player.state());
+            if player.ready() && !player.attached() {
+                player.attach(&gpu.video_target()).unwrap();
+            }
+            if player.frame_ready() {
+                let pixels = draw(&mut gpu, player, white, true);
+                if done(&pixels) {
+                    return;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    // The clip has colour bars: red at the left, cyan at the right.
+    let red = |p: [u8; 4]| p[0] > 150 && p[1] < 100 && p[2] < 100;
+    let cyan = |p: [u8; 4]| p[0] < 100 && p[1] > 150 && p[2] > 150;
+    // (away from what moves over them)
+    let at = |pixels: &[u8], x, y| common::pixel(pixels, 320, x, y);
+    let whole = |pixels: &[u8]| red(at(pixels, 10, 170)) && cyan(at(pixels, 310, 10));
+    player.send(Command::Open(media("clip.mp4")));
+    until(&mut player, "whole picture", &whole);
+    player.send(Command::TogglePlay);
+    let start = Instant::now();
+    while player.state().playing {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // Eight times as large, first its lower left corner, then its upper right one: one bar fills the window.
+    let edge = 0.5 - 0.5 / 8.0;
+    player.send(Command::SetZoom(3.0, edge, -edge));
+    until(&mut player, "red alone", &|pixels| [60, 160, 315].into_iter().all(|x| red(at(pixels, x, 90))));
+    player.send(Command::SetZoom(3.0, -edge, edge));
+    until(&mut player, "cyan alone", &|pixels| [60, 160, 315].into_iter().all(|x| cyan(at(pixels, x, 90))));
+    player.send(Command::Open(media("clip.mp4")));
+    until(&mut player, "whole picture again", &whole);
+}

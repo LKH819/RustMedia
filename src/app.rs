@@ -13,12 +13,13 @@ use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::raw_window_handle::HasWindowHandle;
 use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Window, WindowId};
 
-use crate::actions::{Action, VOLUME_STEP, action_for_key};
+use crate::actions::{Action, action_for_key};
 use crate::gpu::{self, Gpu, GpuError, Prepared, TextureId, Vertex};
 use crate::image::Picture;
 use crate::media::MediaKind;
 use crate::overlay::Overlay;
 use crate::session::{Layer, SHOW_ANYWAY, Session, Shown};
+use crate::settings::{Notches, Store};
 use crate::timings::{self, mark};
 use crate::ui::{AutoHide, TITLE_HEIGHT, UiModel};
 use crate::video::Player;
@@ -64,6 +65,8 @@ enum Wake {
     Update,
     /// The controls look different now.
     Redraw,
+    /// The settings were read or saved.
+    Settings,
 }
 
 /// Opens the window and runs until it is closed.
@@ -183,6 +186,8 @@ struct Mouse {
     /// What the left button holds since when it went down where, until it goes up or the drag is the system's.
     pressed: Option<(Hold, PhysicalPosition<f64>)>,
     last_click: Option<(Instant, PhysicalPosition<f64>)>,
+    /// What the wheel turned since the last whole notch.
+    notches: Notches,
 }
 
 /// Whether two places are further apart than `points`.
@@ -208,6 +213,9 @@ struct App {
     overlay_at: Option<Instant>,
     /// What was asked for with them, to be done after drawing.
     actions: Vec<Action>,
+    settings: Store,
+    /// Their panel is open.
+    settings_open: bool,
     modifiers: ModifiersState,
     mouse: Mouse,
     /// The screen is kept on.
@@ -229,7 +237,11 @@ struct App {
 
 impl App {
     fn new(options: Options, proxy: EventLoopProxy<Wake>, prepared: Prepared) -> App {
+        let redraw = proxy.clone();
+        let settings = Store::open(crate::platform::settings_file(), Arc::new(move || _ = redraw.send_event(Wake::Settings)));
         App {
+            settings,
+            settings_open: false,
             options,
             proxy,
             prepared: Some(prepared),
@@ -417,6 +429,7 @@ impl App {
         let canvas = self.canvas.insert(Canvas::new(gpu::prepare(), window)?);
         if let Some(player) = player {
             player.attach(&canvas.gpu.video_target()).map_err(GpuError::Other)?;
+            session.video_reopened();
         }
         Ok(())
     }
@@ -464,7 +477,7 @@ impl App {
         let on_control = self.overlay.as_ref().is_some_and(|overlay| {
             overlay.menu_open() || self.mouse.at.is_some_and(|at| self.opacity > 0.0 && overlay.is_at(at.x as f32, at.y as f32))
         });
-        let held = on_control || self.mouse.pressed.is_some_and(|(hold, _)| hold == Hold::Control);
+        let held = on_control || self.settings_open || self.mouse.pressed.is_some_and(|(hold, _)| hold == Hold::Control);
         self.opacity = self.auto_hide.opacity(now, held);
         self.overlay_at = self.auto_hide.next_change(now).filter(|_| !held);
         let fullscreen = window.fullscreen().is_some();
@@ -478,6 +491,7 @@ impl App {
             video: video.as_ref(),
             // (while the next file opens, the name is that file's already)
             error: if let (Shown::Error(reason), None) = (session.shown(), session.opening_since()) { Some(reason) } else { None },
+            settings: self.settings_open.then(|| (self.settings.get(), self.settings.error())),
             fullscreen,
             opacity: self.opacity,
         };
@@ -512,6 +526,21 @@ impl App {
         match action {
             Action::Back if menu.is_some() => {
                 menu.inspect(|overlay| overlay.close_menus());
+                window.request_redraw();
+            }
+            Action::ToggleSettings | Action::Back if self.settings_open => {
+                self.settings_open = false;
+                self.auto_hide.moved(Instant::now());
+                window.request_redraw();
+            }
+            Action::ToggleSettings => {
+                self.settings_open = true;
+                // (another window may have changed them)
+                self.settings.reload();
+                window.request_redraw();
+            }
+            Action::ChangeSettings(settings) => {
+                self.settings.set(settings);
                 window.request_redraw();
             }
             Action::Back if window.fullscreen().is_none() => event_loop.exit(),
@@ -568,7 +597,7 @@ impl App {
             Hold::Control => {}
             Hold::Panning => session.pan((at.x - before.x) as f32, (at.y - before.y) as f32),
             Hold::Title | Hold::Picture if !apart(at, pressed, DRAG_FROM, window.scale_factor()) => {}
-            Hold::Picture if matches!(session.shown(), Shown::Image(image) if !image.view.is_fit()) => {
+            Hold::Picture if session.zoomed() => {
                 self.mouse.pressed = Some((Hold::Panning, pressed));
                 session.pan((at.x - pressed.x) as f32, (at.y - pressed.y) as f32);
             }
@@ -609,6 +638,11 @@ impl App {
             } else {
                 Hold::Picture
             };
+            if hold == Hold::Picture && self.settings_open {
+                // A click beside the panel closes it, and does nothing else.
+                self.act(event_loop, Action::ToggleSettings);
+                return;
+            }
             self.mouse.pressed = Some((hold, at));
             if hold == Hold::Control {
                 self.mouse.last_click = None;
@@ -629,15 +663,50 @@ impl App {
         if !double {
             self.mouse.last_click = Some((now, at));
         }
-        // At once, without waiting for a second click: that one plays or pauses back.
-        if hold == Hold::Picture && self.session.as_ref().is_some_and(|session| session.kind() == MediaKind::Video) {
-            self.act(event_loop, Action::TogglePlay);
+        let (settings, place) = (self.settings.get(), (at.x as f32, at.y as f32));
+        // At once, without waiting for a second click: that one undoes it.
+        if let Some(action) = settings.click.action(place).filter(|_| hold == Hold::Picture) {
+            self.act(event_loop, action);
         }
         if double {
             let fullscreen = self.window.as_ref().is_some_and(|window| window.fullscreen().is_some());
-            let title = hold == Hold::Title && !fullscreen;
-            self.act(event_loop, if title { Action::ToggleMaximize } else { Action::ToggleFullscreen });
+            let action = match hold {
+                Hold::Title if fullscreen => Some(Action::ToggleFullscreen),
+                Hold::Title => Some(Action::ToggleMaximize),
+                _ => settings.double_click.action(place),
+            };
+            if let Some(action) = action {
+                self.act(event_loop, action);
+            }
         }
+    }
+
+    /// The middle button and the two at the side, when they go down.
+    fn other_button(&mut self, event_loop: &ActiveEventLoop, button: MouseButton) {
+        let Some(at) = self.mouse.at.map(|at| (at.x as f32, at.y as f32)) else { return };
+        // (on the controls and in an open list they mean nothing)
+        if self.overlay.as_ref().is_some_and(|overlay| overlay.menu_open() || self.opacity > 0.0 && overlay.is_at(at.0, at.1)) {
+            return;
+        }
+        let settings = self.settings.get();
+        let action = match button {
+            MouseButton::Middle => settings.middle_click.action(at),
+            MouseButton::Back => settings.side_buttons.button(-1),
+            MouseButton::Forward => settings.side_buttons.button(1),
+            _ => None,
+        };
+        if let Some(action) = action {
+            self.by_mouse(event_loop, action);
+        }
+    }
+
+    /// Does what the wheel or a further button asked for.
+    fn by_mouse(&mut self, event_loop: &ActiveEventLoop, action: Action) {
+        // (what it did shows on the controls. Another file is seen without them)
+        if !matches!(action, Action::Next | Action::Previous | Action::ToggleFullscreen) {
+            self.auto_hide.moved(Instant::now());
+        }
+        self.act(event_loop, action);
     }
 
     fn wheel(&mut self, event_loop: &ActiveEventLoop, delta: MouseScrollDelta) {
@@ -647,17 +716,21 @@ impl App {
             // (a touchpad: this many points are about one notch)
             MouseScrollDelta::PixelDelta(by) => (by.y / (50.0 * window.scale_factor())) as f32,
         };
-        if let Some(overlay) = self.overlay.as_mut().filter(|overlay| overlay.menu_open()) {
+        let at = self.mouse.at.map(|at| (at.x as f32, at.y as f32));
+        let on_panel = |overlay: &Overlay| self.settings_open && at.is_some_and(|(x, y)| overlay.is_at(x, y));
+        if let Some(overlay) = self.overlay.as_mut().filter(|overlay| overlay.menu_open() || on_panel(overlay)) {
             overlay.wheel(steps);
             window.request_redraw();
             return;
         }
-        let action = match session.kind() {
-            MediaKind::Video => Action::VolumeBy(f64::from(steps) * VOLUME_STEP),
-            MediaKind::Image => Action::Zoom { steps, at: self.mouse.at.map(|at| (at.x as f32, at.y as f32)) },
-        };
-        self.auto_hide.moved(Instant::now());
-        self.act(event_loop, action);
+        let settings = self.settings.get();
+        let turn = if self.modifiers.control_key() { settings.ctrl_scroll } else { settings.scroll };
+        let Some(action) = turn.wheel(steps, at, &mut self.mouse.notches) else { return };
+        // (each file is seen before the next one, however fast the wheel turns)
+        if matches!(action, Action::Next | Action::Previous) && session.opening_since().is_some() {
+            return;
+        }
+        self.by_mouse(event_loop, action);
     }
 
     /// Does what the controls asked for while they were drawn, and stops the app when something it cannot do without failed.
@@ -719,6 +792,8 @@ impl ApplicationHandler<Wake> for App {
         match wake {
             Wake::Update => self.update(),
             Wake::Redraw => self.redraw(),
+            Wake::Settings if self.settings.update() && self.settings_open => self.redraw(),
+            Wake::Settings => {}
         }
         self.finish(event_loop);
     }
@@ -759,6 +834,7 @@ impl ApplicationHandler<Wake> for App {
             }
             WindowEvent::CursorMoved { position, .. } => self.mouse_moved(position),
             WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => self.mouse_button(event_loop, state),
+            WindowEvent::MouseInput { state: ElementState::Pressed, button, .. } => self.other_button(event_loop, button),
             WindowEvent::MouseWheel { delta, .. } => self.wheel(event_loop, delta),
             WindowEvent::DroppedFile(path) => {
                 if let Some(session) = &mut self.session {
