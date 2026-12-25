@@ -16,6 +16,7 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
+use windows::Win32::System::Power::{ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED, SetThreadExecutionState};
 use windows::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
 use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes, TerminateProcess};
 use windows::Win32::System::Variant::VT_UI2;
@@ -23,6 +24,13 @@ use windows::core::{HSTRING, Interface, w};
 
 use crate::image::Picture;
 use crate::image::decode::{self, Fixes};
+
+/// Keeps the screen on and the computer awake, or no longer. Lasts while the calling thread lives.
+pub fn keep_display_awake(on: bool) {
+    let what = if on { ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED } else { ES_CONTINUOUS };
+    // SAFETY: takes no pointers.
+    unsafe { SetThreadExecutionState(what) };
+}
 
 /// How long ago this process was created. Zero if Windows does not say.
 pub fn process_age() -> Duration {
@@ -224,5 +232,17 @@ mod tests {
         unsafe { windows::Win32::Storage::FileSystem::SetFileAttributesW(&HSTRING::from(&*path), FILE_ATTRIBUTE_OFFLINE).unwrap() };
         assert!(!is_local(&path));
         assert!(!is_local(&dir.path().join("missing")));
+    }
+
+    #[test]
+    fn the_screen_stays_on_only_while_asked() {
+        // (each call returns what was set before)
+        // SAFETY: takes no pointers.
+        let set_before = || unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
+        keep_display_awake(true);
+        assert_ne!(set_before().0 & ES_DISPLAY_REQUIRED.0, 0);
+        keep_display_awake(true);
+        keep_display_awake(false);
+        assert_eq!(set_before().0 & ES_DISPLAY_REQUIRED.0, 0);
     }
 }

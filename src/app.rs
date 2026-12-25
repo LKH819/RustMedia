@@ -101,10 +101,11 @@ impl Pace {
         let rate = f64::from(self.frames.saturating_sub(1)) / (last - first).as_secs_f64().max(0.001);
         let state = player.state();
         println!(
-            "played {} frames at {rate:.2} a second, longest gap {:.1} ms, dropped {}, decoder {}",
+            "played {} frames at {rate:.2} a second, longest gap {:.1} ms, dropped {}, sound off by {:.0} ms, decoder {}",
             self.frames,
             self.longest_gap.as_secs_f64() * 1000.0,
             state.dropped_frames,
+            state.sync * 1000.0,
             state.hardware_decoder.as_deref().unwrap_or("software"),
         );
     }
@@ -206,6 +207,8 @@ struct App {
     actions: Vec<Action>,
     modifiers: ModifiersState,
     mouse: Mouse,
+    /// The screen is kept on.
+    awake: bool,
     /// mpv has a frame that is not on screen yet.
     frame_due: bool,
     /// The window is on the screen.
@@ -232,6 +235,7 @@ impl App {
             opacity: 0.0,
             overlay_at: None,
             actions: Vec::new(),
+            awake: false,
             modifiers: ModifiersState::empty(),
             mouse: Mouse::default(),
             frame_due: false,
@@ -744,6 +748,11 @@ impl ApplicationHandler<Wake> for App {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
         let session = self.session.as_ref();
+        let awake = session.is_some_and(Session::keeps_awake);
+        if awake != self.awake {
+            self.awake = awake;
+            crate::platform::keep_display_awake(awake);
+        }
         // (a file that is still opening is looked at once more when its time is up, then only when a thread reports something)
         let show_anyway = session.and_then(Session::opening_since).map(|since| since + SHOW_ANYWAY).filter(|at| *at > now);
         let next = [self.then_at, show_anyway, self.overlay_at, session.and_then(Session::next_tick)].into_iter().flatten().min();

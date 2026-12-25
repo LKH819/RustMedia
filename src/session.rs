@@ -478,6 +478,11 @@ impl Session {
         Some(PlayerState { volume: self.volume, muted: self.muted, speed: self.speed, ..player.state() })
     }
 
+    /// Whether the screen has to stay on, because someone is watching without touching anything.
+    pub fn keeps_awake(&self) -> bool {
+        matches!(self.shown, Shown::Video { still: false }) && self.player_state().is_some_and(|state| state.playing)
+    }
+
     /// The player, to draw its frames.
     pub fn player(&mut self) -> Option<&mut Player> {
         self.player.as_mut()
@@ -668,8 +673,14 @@ mod tests {
         let (mut session, dir) = session(&[("clip.mp4", "1.mp4"), ("photo.jpg", "2.jpg"), ("silent.webm", "3.webm")]);
         session.open(&dir.path().join("1.mp4"), Instant::now());
         wait_for(&mut session, "video", |s| playing(s) && s.position().is_some());
+        assert!(session.keeps_awake());
+        act(&mut session, Action::TogglePlay);
+        wait_for(&mut session, "pause", |s| !s.keeps_awake());
+        act(&mut session, Action::TogglePlay);
+        wait_for(&mut session, "playing again", Session::keeps_awake);
         act(&mut session, Action::Next);
         wait_for(&mut session, "image", image_named("2.jpg"));
+        assert!(!session.keeps_awake());
         wait_for(&mut session, "silence", |s| state(s).path.is_none() && !state(s).playing);
         act(&mut session, Action::Next);
         wait_for(&mut session, "other video", playing);

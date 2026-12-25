@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use ffi::{Event, Format, Mpv, RenderContext, Value};
 
 use crate::gpu::VideoTarget;
+use crate::timings;
 
 /// mpv's file name on this system.
 const LIBRARY: &str = if cfg!(windows) { "libmpv-2.dll" } else { "libmpv.2.dylib" };
@@ -73,6 +74,8 @@ pub struct PlayerState {
     pub hardware_decoder: Option<String>,
     /// Frames that were left out because they came too late.
     pub dropped_frames: u64,
+    /// How many seconds the sound is ahead of the picture. Only known with `--timings`.
+    pub sync: f64,
     /// Why the file, or mpv itself, could not be opened.
     pub error: Option<String>,
 }
@@ -93,6 +96,7 @@ impl Default for PlayerState {
             subtitles: Vec::new(),
             hardware_decoder: None,
             dropped_frames: 0,
+            sync: 0.0,
             error: None,
         }
     }
@@ -238,7 +242,7 @@ fn library() -> Result<PathBuf, String> {
 }
 
 /// The properties that make up [`PlayerState`]. A property's place here is its id in events.
-const OBSERVED: [(&str, Format); 13] = [
+const OBSERVED: [(&str, Format); 14] = [
     ("pause", Format::Flag),
     ("eof-reached", Format::Flag),
     ("time-pos", Format::Double),
@@ -252,7 +256,11 @@ const OBSERVED: [(&str, Format); 13] = [
     ("hwdec-current", Format::Text),
     ("frame-drop-count", Format::Double),
     ("decoder-frame-drop-count", Format::Double),
+    (SYNC, Format::Double),
 ];
+
+/// Changes with every frame, so it is only asked for when someone measures.
+const SYNC: &str = "avsync";
 
 /// Loads mpv and runs it until the player is dropped.
 fn control(shared: &Shared, inbox: &Receiver<Message>, output: &[(&str, &str)]) -> Result<(), String> {
@@ -285,6 +293,9 @@ fn control(shared: &Shared, inbox: &Receiver<Message>, output: &[(&str, &str)]) 
     }
     mpv.initialize()?;
     for (id, (name, format)) in OBSERVED.iter().enumerate() {
+        if *name == SYNC && timings::elapsed().is_none() {
+            continue;
+        }
         mpv.observe(id as u64, name, *format)?;
     }
     let _ = shared.mpv.set(mpv);
@@ -371,6 +382,7 @@ struct File {
     hardware_decoder: Option<String>,
     /// Dropped before showing, and while decoding.
     dropped: (f64, f64),
+    sync: f64,
     volume: f64,
     muted: bool,
     speed: f64,
@@ -393,6 +405,7 @@ impl File {
             "track-list" => self.tracks = value,
             "frame-drop-count" => self.dropped.0 = number,
             "decoder-frame-drop-count" => self.dropped.1 = number,
+            SYNC => self.sync = number,
             "hwdec-current" => self.hardware_decoder = value.text().filter(|name| *name != "no").map(str::to_owned),
             _ => {}
         }
@@ -409,6 +422,7 @@ impl File {
         state.subtitles = self.tracks("sub");
         state.hardware_decoder.clone_from(&self.hardware_decoder);
         state.dropped_frames = (self.dropped.0 + self.dropped.1) as u64;
+        state.sync = self.sync;
     }
 
     /// The tracks of one type.
