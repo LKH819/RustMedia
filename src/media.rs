@@ -35,6 +35,13 @@ pub fn kind_of(path: &Path) -> Option<MediaKind> {
     }
 }
 
+/// The kind of a file from its name alone, for the window's thread, which must not wait for a disk. A `.ts` counts as a video:
+/// a folder's list has only those that are.
+pub fn kind_by_name(path: &Path) -> Option<MediaKind> {
+    let is_ts = path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("ts"));
+    if is_ts { Some(MediaKind::Video) } else { kind_of(path) }
+}
+
 /// Whether a `.ts` file is video. Most are TypeScript, so the content has to say: a transport stream has the byte 0x47 at
 /// the start of every packet, 188 bytes apart, or 192 apart after 4 bytes of time code (Blu-ray, camcorders).
 fn is_transport_stream(path: &Path) -> bool {

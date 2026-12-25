@@ -138,6 +138,14 @@ fn draw(gpu: &mut dyn Gpu, player: &mut Player, white: TextureId, overlay: bool)
     pixels
 }
 
+/// The first draw after a build may take seconds, while the driver compiles mpv's shaders. The short clip is over by then.
+fn play_again_at_the_end(player: &Player) {
+    if player.state().ended {
+        player.send(Command::TogglePlay);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 #[test]
 fn video_is_drawn_with_an_overlay_on_top() {
     let window = common::HiddenWindow::new(320, 180);
@@ -155,6 +163,7 @@ fn video_is_drawn_with_an_overlay_on_top() {
         let start = Instant::now();
         while !player.frame_ready() {
             assert!(start.elapsed() < Duration::from_secs(10), "no frame: {:?}", player.state());
+            play_again_at_the_end(player);
             std::thread::sleep(Duration::from_millis(1));
         }
     };
@@ -210,7 +219,38 @@ fn twenty_players_open_and_close_on_one_device() {
                 draw(&mut gpu, &mut player, white, true);
                 frames += 1;
             }
+            play_again_at_the_end(&player);
             std::thread::sleep(Duration::from_millis(1));
         }
     }
+}
+
+#[test]
+fn a_video_goes_on_after_the_graphics_device_was_replaced() {
+    let window = common::HiddenWindow::new(320, 180);
+    let mut gpu = window.gpu();
+    let mut player = Player::load_for_tests(false, Arc::new(|| {}));
+    player.send(Command::Open(media("clip.mp4")));
+    let draw_until = |gpu: &mut rustmedia::gpu::d3d11::D3d11Gpu, player: &mut Player, what: &str, done: &dyn Fn(&PlayerState) -> bool| {
+        let start = Instant::now();
+        let white = gpu.create_texture(1, 1, &[255; 4], false).unwrap();
+        while !done(&player.state()) {
+            assert!(start.elapsed() < Duration::from_secs(10), "no {what}: {:?}", player.state());
+            if player.ready() && !player.attached() {
+                player.attach(&gpu.video_target()).unwrap();
+            }
+            if player.frame_ready() {
+                draw(gpu, player, white, true);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    draw_until(&mut gpu, &mut player, "first second", &|s| s.size.is_some() && s.position > 0.8);
+    player.detach();
+    drop(gpu);
+    let window = common::HiddenWindow::new(320, 180);
+    let mut gpu = window.gpu();
+    draw_until(&mut gpu, &mut player, "restart", &|s| s.size.is_none());
+    draw_until(&mut gpu, &mut player, "rest", &|s| s.size.is_some() && (s.playing || s.ended));
+    assert!(player.state().position > 0.7, "it started over at {}", player.state().position);
 }

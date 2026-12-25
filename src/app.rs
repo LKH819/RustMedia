@@ -1,29 +1,42 @@
-//! The window: events in, frames out.
+//! The window: events in, frames out. What is open, and what an action does to it, is [`Session`]'s.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
-use winit::dpi::PhysicalSize;
-use winit::event::{ElementState, StartCause, WindowEvent};
+use winit::dpi::{PhysicalPosition, PhysicalSize};
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::keyboard::{Key, NamedKey};
+use winit::keyboard::{Key, ModifiersState};
+use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::raw_window_handle::HasWindowHandle;
-use winit::window::{Window, WindowId};
+use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Window, WindowId};
 
-use crate::gpu::{self, Filter, Gpu, GpuError, TextureId, Vertex};
-use crate::media::{MediaKind, kind_of};
+use crate::actions::{Action, VOLUME_STEP, action_for_key};
+use crate::gpu::{self, Gpu, GpuError, TextureId, Vertex};
+use crate::image::Picture;
+use crate::media::MediaKind;
+use crate::session::{Layer, SHOW_ANYWAY, Session, Shown};
 use crate::timings::{self, mark};
-use crate::video::{Command, Player};
+use crate::video::Player;
+use crate::view::{initial_window_size, part_of_screen};
 
 /// What is behind the picture.
 const BACKGROUND: [f32; 4] = [0.07, 0.07, 0.07, 1.0];
+/// The window's size when its first file has none, because it could not be opened.
+const PLAIN_SIZE: (u32, u32) = (960, 540);
 /// How long the first file stays before `--then` opens the second one: long enough for the first to settle.
 const BEFORE_THEN: Duration = Duration::from_millis(500);
-/// A video that takes longer than this to show its first frame gets its window without one.
-const SHOW_ANYWAY: Duration = Duration::from_millis(500);
+/// How far from the window's edge the mouse still takes hold of it, in points.
+const EDGE: f64 = 6.0;
+/// A press that moves further than this is a drag, in points.
+const DRAG_FROM: f64 = 4.0;
+/// Two clicks within this time are a double-click.
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+
+/// If ending takes longer than this, something is stuck, and the process is ended from outside.
+const LAST_MOMENT: Duration = Duration::from_secs(3);
 
 /// What the command line asked for.
 #[derive(Clone, Debug, Default)]
@@ -46,41 +59,12 @@ pub struct Options {
 #[derive(Clone, Copy, Debug)]
 struct Wake;
 
-/// A decoded picture: width, height, premultiplied RGBA.
-type Pixels = (u32, u32, Vec<u8>);
-
-/// What the decoding thread sends back.
-type Decoded = Result<Pixels, String>;
-
 /// Opens the window and runs until it is closed.
 pub fn run(options: Options) -> Result<(), String> {
     let event_loop = EventLoop::<Wake>::with_user_event().build().map_err(|e| e.to_string())?;
     let mut app = App::new(options, event_loop.create_proxy());
-    // (the decoder starts before the window exists: neither needs the other)
-    if let Some(file) = app.options.file.clone() {
-        app.open(&file);
-    }
     event_loop.run_app(&mut app).map_err(|e| e.to_string())?;
     app.failed.map_or(Ok(()), Err)
-}
-
-/// Reads a picture. Replaced by `image::decode` once that exists.
-fn decode(path: &Path) -> Result<Pixels, String> {
-    let picture = image::ImageReader::open(path).and_then(|r| r.with_guessed_format()).map_err(|e| e.to_string())?;
-    let mut pixels = picture.decode().map_err(|e| e.to_string())?.into_rgba8();
-    for pixel in pixels.pixels_mut() {
-        let alpha = u16::from(pixel[3]);
-        for channel in &mut pixel.0[..3] {
-            *channel = ((u16::from(*channel) * alpha + 127) / 255) as u8;
-        }
-    }
-    Ok((pixels.width(), pixels.height(), pixels.into_raw()))
-}
-
-/// The window's first size: the picture's own, at most 80% of the screen.
-fn first_size(picture: (u32, u32), screen: (u32, u32)) -> PhysicalSize<u32> {
-    let scale = (screen.0 as f32 * 0.8 / picture.0 as f32).min(screen.1 as f32 * 0.8 / picture.1 as f32).min(1.0);
-    PhysicalSize::new((picture.0 as f32 * scale).round() as u32, (picture.1 as f32 * scale).round() as u32)
 }
 
 /// How evenly frames came, for `--timings`.
@@ -119,26 +103,89 @@ impl Pace {
     }
 }
 
+/// The window's drawing surface, and the pictures that are on the graphics card.
+struct Canvas {
+    gpu: Box<dyn Gpu>,
+    /// Pictures with their texture and the frame that is in it.
+    textures: Vec<(Arc<Picture>, TextureId, usize)>,
+}
+
+impl Canvas {
+    fn new(window: &Window) -> Result<Canvas, GpuError> {
+        let handle = window.window_handle().map_err(|e| GpuError::Other(e.to_string()))?.as_raw();
+        let size = window.inner_size();
+        Ok(Canvas { gpu: gpu::create(handle, size.width, size.height)?, textures: Vec::new() })
+    }
+
+    /// The texture with this frame of the picture, made now if there is none.
+    fn texture(&mut self, picture: &Arc<Picture>, frame: usize) -> Result<TextureId, GpuError> {
+        let pixels = &picture.frames[frame];
+        if let Some((_, texture, shows)) = self.textures.iter_mut().find(|(other, ..)| Arc::ptr_eq(other, picture)) {
+            if *shows != frame {
+                self.gpu.update_texture(*texture, 0, 0, pixels.width, pixels.height, &pixels.rgba)?;
+                *shows = frame;
+            }
+            return Ok(*texture);
+        }
+        // (an animation's texture changes all the time, and only ones without smaller copies can)
+        let still = picture.frames.len() == 1;
+        let texture = self.gpu.create_texture(pixels.width, pixels.height, &pixels.rgba, still)?;
+        self.textures.push((picture.clone(), texture, frame));
+        Ok(texture)
+    }
+
+    /// Frees the textures of all other pictures.
+    fn keep_only(&mut self, pictures: &[Arc<Picture>]) {
+        self.textures.retain(|(picture, texture, _)| {
+            let wanted = pictures.iter().any(|other| Arc::ptr_eq(other, picture));
+            if !wanted {
+                self.gpu.destroy_texture(*texture);
+            }
+            wanted
+        });
+    }
+
+    fn draw(&mut self, layer: &Layer) -> Result<(), GpuError> {
+        let texture = self.texture(&layer.picture, layer.frame)?;
+        let [a, b, c, d] = layer.corners;
+        let corner = |pos, uv| Vertex { pos, uv, color: [255; 4] };
+        let corners = [corner(a, [0.0, 0.0]), corner(b, [1.0, 0.0]), corner(c, [1.0, 1.0]), corner(d, [0.0, 1.0])];
+        self.gpu.draw(texture, &corners, &[0, 1, 2, 0, 2, 3], None, layer.filter);
+        Ok(())
+    }
+}
+
+/// What the mouse is doing.
+#[derive(Default)]
+struct Mouse {
+    at: PhysicalPosition<f64>,
+    /// Where the left button went down, until it goes up or the drag is the system's.
+    pressed: Option<PhysicalPosition<f64>>,
+    /// The press became a drag of the picture.
+    panning: bool,
+    last_click: Option<(Instant, PhysicalPosition<f64>)>,
+}
+
+/// Whether two places are further apart than `points`.
+fn apart(a: PhysicalPosition<f64>, b: PhysicalPosition<f64>, points: f64, scale: f64) -> bool {
+    (a.x - b.x).hypot(a.y - b.y) > points * scale
+}
+
 struct App {
     options: Options,
     proxy: EventLoopProxy<Wake>,
     // (dropped in this order: mpv lets go of the surface, and the surface has to go before its window)
-    /// Made when the first video is opened, never for an image.
-    player: Option<Player>,
-    gpu: Option<Box<dyn Gpu>>,
+    session: Option<Session>,
+    canvas: Option<Canvas>,
     window: Option<Window>,
-    decoded: (Sender<Decoded>, Receiver<Decoded>),
-    picture: Option<(TextureId, u32, u32)>,
-    /// What the window shows: the picture above, or mpv's video.
-    showing_video: bool,
-    /// A video was asked for and has not shown yet, since when.
-    video_since: Option<Instant>,
+    modifiers: ModifiersState,
+    mouse: Mouse,
     /// mpv has a frame that is not on screen yet.
     frame_due: bool,
-    /// The window has the size of its first file. Later files do not change it.
+    /// The window is on the screen.
+    visible: bool,
+    /// It has the size of its first file. Later files do not change it.
     sized: bool,
-    /// A white pixel, for plain shapes.
-    white: Option<TextureId>,
     pace: Pace,
     /// When `--then` is due.
     then_at: Option<Instant>,
@@ -151,62 +198,49 @@ impl App {
         App {
             options,
             proxy,
-            player: None,
-            gpu: None,
+            session: None,
+            canvas: None,
             window: None,
-            decoded: channel(),
-            picture: None,
-            showing_video: false,
-            video_since: None,
+            modifiers: ModifiersState::empty(),
+            mouse: Mouse::default(),
             frame_due: false,
+            visible: false,
             sized: false,
-            white: None,
             pace: Pace::default(),
             then_at: None,
             failed: None,
         }
     }
 
-    /// Starts opening a file on another thread.
-    fn open(&mut self, path: &Path) {
-        mark("requested");
-        if kind_of(path) == Some(MediaKind::Video) {
-            let (proxy, mute) = (self.proxy.clone(), self.options.mute);
-            let player = self.player.get_or_insert_with(|| {
-                let player = Player::load(Arc::new(move || {
-                    let _ = proxy.send_event(Wake);
-                }));
-                if mute {
-                    player.send(Command::SetMute(true));
-                }
-                player
-            });
-            player.send(Command::Open(path.to_owned()));
-            self.video_since = Some(Instant::now());
-            self.frame_due = false;
-            return;
-        }
-        if let Some(player) = &self.player {
-            player.send(Command::Stop);
-        }
-        self.video_since = None;
-        let (path, proxy, sender) = (path.to_owned(), self.proxy.clone(), self.decoded.0.clone());
-        std::thread::spawn(move || {
-            let picture = decode(&path);
-            mark("decoded");
-            let _ = sender.send(picture);
+    /// Starts opening the file, then makes the window: neither has to wait for the other.
+    fn start(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
+        let screen = event_loop.primary_monitor().or_else(|| event_loop.available_monitors().next()).map(|monitor| monitor.size());
+        let screen = screen.map_or((1920, 1080), |size| (size.width, size.height));
+        let proxy = self.proxy.clone();
+        let wake = Arc::new(move || {
             let _ = proxy.send_event(Wake);
         });
-    }
+        let decode = Arc::new(|path: &std::path::Path, fit| {
+            let picture = crate::image::decode(path, fit);
+            mark(if fit.is_some() { "decoded" } else { "decoded in full" });
+            picture
+        });
+        let mut session = Session::new(part_of_screen(screen), decode, Box::new(Player::load), wake);
+        if self.options.mute {
+            session.mute();
+        }
+        if let Some(file) = &self.options.file {
+            session.open(file, Instant::now());
+        }
+        self.session = Some(session);
 
-    /// Makes the window, hidden until there is something in it, so no empty frame flashes up.
-    fn make_window(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
+        // Hidden until there is something in it, so no empty frame flashes up.
         #[allow(unused_mut)]
         let mut attributes = Window::default_attributes()
             .with_title("RustMedia")
             .with_decorations(false)
             .with_visible(false)
-            .with_inner_size(PhysicalSize::new(1280, 720));
+            .with_inner_size(PhysicalSize::new(PLAIN_SIZE.0, PLAIN_SIZE.1));
         #[cfg(windows)]
         {
             use winit::platform::windows::WindowAttributesExtWindows;
@@ -214,212 +248,369 @@ impl App {
         }
         let window = event_loop.create_window(attributes).map_err(|e| e.to_string())?;
         mark("window");
-        let handle = window.window_handle().map_err(|e| e.to_string())?.as_raw();
-        let size = window.inner_size();
-        let mut gpu = gpu::create(handle, size.width, size.height).map_err(|e| e.to_string())?;
-        self.white = Some(gpu.create_texture(1, 1, &[255; 4], false).map_err(|e| e.to_string())?);
-        self.gpu = Some(gpu);
+        self.canvas = Some(Canvas::new(&window).map_err(|e| e.to_string())?);
         mark("device");
         self.window = Some(window);
+        if self.options.file.is_none() {
+            self.appear(None);
+        }
         Ok(())
     }
 
-    /// Gives the window the size of the first file, in the middle of the screen.
-    fn size_window(&mut self, media: (u32, u32)) {
-        let Some(window) = self.window.as_ref().filter(|_| !self.sized) else { return };
-        self.sized = true;
-        let Some(monitor) = window.current_monitor() else { return };
-        let (screen, corner) = (monitor.size(), monitor.position());
-        let size = first_size(media, (screen.width, screen.height));
-        let _ = window.request_inner_size(size);
-        let middle = |start: i32, screen: u32, size: u32| start + (screen.saturating_sub(size) / 2) as i32;
-        window.set_outer_position(winit::dpi::PhysicalPosition::new(
-            middle(corner.x, screen.width, size.width),
-            middle(corner.y, screen.height, size.height),
-        ));
-    }
-
-    /// Takes in what mpv reported, and draws its new frame if there is one.
-    fn update_video(&mut self) -> Result<(), String> {
-        let (Some(player), Some(gpu)) = (&mut self.player, &self.gpu) else { return Ok(()) };
-        if player.ready() && !player.attached() {
-            mark("mpv loaded");
-            player.attach(&gpu.video_target())?;
+    /// Shows the window in the middle of the screen, with the size of its first file. `None`: there is no such size yet.
+    fn appear(&mut self, media: Option<(u32, u32)>) {
+        let Some(window) = &self.window else { return };
+        if self.sized || (self.visible && media.is_none()) {
+            return;
         }
-        let state = player.state();
-        if let Some(error) = state.error {
-            return Err(error);
+        self.sized = media.is_some();
+        if let Some(monitor) = window.current_monitor() {
+            let (screen, corner) = (monitor.size(), monitor.position());
+            let (w, h) = initial_window_size(media.unwrap_or(PLAIN_SIZE), (screen.width, screen.height));
+            let _ = window.request_inner_size(PhysicalSize::new(w, h));
+            let middle = |start: i32, screen: u32, size: u32| start + (screen.saturating_sub(size) / 2) as i32;
+            window.set_outer_position(PhysicalPosition::new(middle(corner.x, screen.width, w), middle(corner.y, screen.height, h)));
         }
-        self.frame_due |= player.frame_ready();
-        if let (Some(_), Some(size)) = (self.video_since, state.size) {
-            self.video_since = None;
-            self.showing_video = true;
-            self.pace = Pace::default();
-            self.size_window(size);
-            self.redraw().map_err(|e| e.to_string())?;
-            mark("first video frame");
-            self.shown();
-        } else if self.frame_due && (self.showing_video || self.video_since.is_some()) {
-            // Always drawn as soon as it is announced, also before the window shows: mpv waits for each frame to be taken.
-            self.showing_video = true;
-            self.redraw().map_err(|e| e.to_string())?;
-        } else if let Some(window) = &self.window
-            && self.video_since.is_some_and(|since| since.elapsed() >= SHOW_ANYWAY)
-        {
+        let size = window.inner_size();
+        if let Some(session) = &mut self.session {
+            session.resize((size.width, size.height), Instant::now());
+        }
+        // (drawn first: the window appears with its picture)
+        self.redraw();
+        if let (Some(window), false) = (&self.window, self.visible) {
             window.set_visible(true);
+            window.focus_window();
+        }
+        self.visible = true;
+    }
+
+    /// Takes in what other threads have done, and draws it.
+    fn update(&mut self) {
+        let (Some(session), Some(canvas)) = (&mut self.session, &self.canvas) else { return };
+        let was_opening = session.opening_since().is_some();
+        if let Some(player) = session.player() {
+            if player.ready() && !player.attached() {
+                mark("mpv loaded");
+                if let Err(message) = player.attach(&canvas.gpu.video_target()) {
+                    self.failed = Some(message);
+                    return;
+                }
+            }
+            if player.frame_ready() {
+                self.frame_due = true;
+                session.frame_arrived();
+            }
+        }
+        let changed = session.update(Instant::now());
+        let opened = was_opening && session.opening_since().is_none();
+        let size = match session.shown() {
+            _ if !opened || self.sized => None,
+            Shown::Image(image) => Some(image.size()),
+            Shown::Video { .. } => session.player().and_then(|player| player.state().size),
+            Shown::Nothing | Shown::Error(_) => None,
+        };
+        if opened && (size.is_some() || !self.visible) {
+            self.appear(size);
+        } else if changed || self.frame_due {
+            // (a video's frames are drawn as soon as they come, also before the window shows: mpv waits for each to be taken)
+            self.redraw();
+        }
+        if opened {
+            self.pace = Pace::default();
+            self.opened();
+        }
+    }
+
+    /// The file asked for is on screen: goes on to `--then` or the end.
+    fn opened(&mut self) {
+        mark("presented");
+        let after = match &self.options {
+            Options { then: Some(_), .. } => BEFORE_THEN,
+            Options { exit_after_first_frame: true, .. } => Duration::ZERO,
+            Options { exit_after: Some(after), .. } => *after,
+            _ => return,
+        };
+        self.then_at = Some(Instant::now() + after);
+    }
+
+    /// Draws one frame. After a loss of the graphics device it makes everything again, and draws on the new one.
+    fn redraw(&mut self) {
+        let result = match self.draw_frame() {
+            Err(GpuError::DeviceLost) => self.replace_canvas().and_then(|()| self.draw_frame()),
+            result => result,
+        };
+        if let Err(error) = result {
+            self.failed = Some(error.to_string());
+        }
+    }
+
+    fn replace_canvas(&mut self) -> Result<(), GpuError> {
+        let (Some(window), Some(session)) = (&self.window, &mut self.session) else { return Ok(()) };
+        let mut player = session.player().filter(|player| player.attached());
+        if let Some(player) = &mut player {
+            player.detach();
+        }
+        self.canvas = None; // (a window can have one surface at a time)
+        let canvas = self.canvas.insert(Canvas::new(window)?);
+        if let Some(player) = player {
+            player.attach(&canvas.gpu.video_target()).map_err(GpuError::Other)?;
         }
         Ok(())
     }
 
-    /// Takes a finished picture, sizes the window to the first one, and shows it.
-    fn take_picture(&mut self, (w, h, rgba): Pixels) -> Result<(), GpuError> {
-        let Some(gpu) = &mut self.gpu else { return Ok(()) };
-        let texture = gpu.create_texture(w, h, &rgba, true)?;
-        if let Some((old, ..)) = self.picture.replace((texture, w, h)) {
-            gpu.destroy_texture(old);
-        }
-        self.showing_video = false;
-        self.size_window((w, h));
-        self.redraw()?;
-        self.shown();
-        Ok(())
-    }
-
-    /// Draws one frame.
-    fn redraw(&mut self) -> Result<(), GpuError> {
-        let (Some(window), Some(gpu)) = (&self.window, &mut self.gpu) else { return Ok(()) };
+    fn draw_frame(&mut self) -> Result<(), GpuError> {
+        let (Some(window), Some(canvas), Some(session)) = (&self.window, &mut self.canvas, &mut self.session) else { return Ok(()) };
         let size = window.inner_size();
         if size.width == 0 || size.height == 0 {
             return Ok(()); // minimised
         }
-        gpu.resize(size.width, size.height)?;
-        gpu.begin_frame(BACKGROUND)?;
-        if let Some(player) = self.player.as_mut().filter(|_| self.showing_video) {
-            player.render(&gpu.video_target()).map_err(GpuError::Other)?;
-            // (a plain progress bar until the real controls exist: it shows that drawing over the video works)
-            let state = player.state();
-            let done = if state.duration > 0.0 { (state.position / state.duration).clamp(0.0, 1.0) as f32 } else { 0.0 };
-            let (w, h) = (size.width as f32, size.height as f32);
-            let mut bar = |width: f32, color: [u8; 4]| {
-                let corner = |x, y| Vertex { pos: [x, y], uv: [0.5, 0.5], color };
-                let corners = [corner(0.0, h - 8.0), corner(width, h - 8.0), corner(width, h), corner(0.0, h)];
-                if let Some(white) = self.white {
-                    gpu.draw(white, &corners, &[0, 1, 2, 0, 2, 3], None, Filter::Linear);
-                }
-            };
-            bar(w, [60, 60, 60, 160]);
-            bar(w * done, [255, 255, 255, 255]);
-            gpu.present()?;
+        canvas.gpu.resize(size.width, size.height)?;
+        canvas.gpu.begin_frame(BACKGROUND)?;
+        let layer = if let Shown::Image(image) = session.shown() { image.layer() } else { None };
+        let video = matches!(session.shown(), Shown::Video { .. });
+        if let Some(layer) = &layer {
+            canvas.draw(layer)?;
+        }
+        let mut player = session.player().filter(|_| video);
+        if let Some(player) = &mut player {
+            player.render(&canvas.gpu.video_target()).map_err(GpuError::Other)?;
+        }
+        canvas.gpu.present()?;
+        if let Some(player) = player {
             player.swapped();
             if std::mem::take(&mut self.frame_due) {
                 self.pace.count();
             }
-            return Ok(());
         }
-        if let Some((texture, w, h)) = self.picture {
-            let (window_w, window_h) = (size.width as f32, size.height as f32);
-            let scale = (window_w / w as f32).min(window_h / h as f32).min(1.0);
-            let (w, h) = ((w as f32 * scale).round(), (h as f32 * scale).round());
-            let (x, y) = (((window_w - w) / 2.0).floor(), ((window_h - h) / 2.0).floor());
-            let corner = |px, py, u, v| Vertex { pos: [px, py], uv: [u, v], color: [255; 4] };
-            let corners = [corner(x, y, 0.0, 0.0), corner(x + w, y, 1.0, 0.0), corner(x + w, y + h, 1.0, 1.0), corner(x, y + h, 0.0, 1.0)];
-            gpu.draw(texture, &corners, &[0, 1, 2, 0, 2, 3], None, Filter::Linear);
+
+        // After the frame is out, the images beside this one go to the graphics card, so that showing one takes no upload.
+        let mut wanted = session.neighbours();
+        wanted.extend(layer.map(|layer| layer.picture));
+        canvas.keep_only(&wanted);
+        for picture in &wanted {
+            canvas.texture(picture, canvas.shown_frame(picture))?;
         }
-        gpu.present()
+        Ok(())
     }
 
-    /// The file asked for is on screen: shows the window the first time, and goes on to `--then` or the end.
-    fn shown(&mut self) {
-        if let Some(window) = &self.window {
-            window.set_visible(true);
+    fn act(&mut self, event_loop: &ActiveEventLoop, action: Action) {
+        let (Some(window), Some(session)) = (&self.window, &mut self.session) else { return };
+        if session.act(action, Instant::now()) {
+            window.request_redraw();
+            // (an image that was ready is shown already)
+            self.update();
+            return;
         }
-        mark("presented");
-        if self.options.then.is_some() {
-            self.then_at = Some(Instant::now() + BEFORE_THEN);
-        } else if self.options.exit_after_first_frame {
-            self.then_at = Some(Instant::now());
-        } else if let Some(after) = self.options.exit_after {
-            self.then_at = Some(Instant::now() + after);
+        match action {
+            Action::Back if window.fullscreen().is_none() => event_loop.exit(),
+            Action::Close => event_loop.exit(),
+            Action::Back | Action::ToggleFullscreen => {
+                let on = window.fullscreen().is_none();
+                window.set_fullscreen(on.then_some(Fullscreen::Borderless(None)));
+            }
+            Action::Minimize => window.set_minimized(true),
+            Action::ToggleMaximize => window.set_maximized(!window.is_maximized()),
+            _ => {}
         }
+    }
+
+    /// The edge or corner of the window at a place, if it can be dragged there.
+    fn edge_at(&self, at: PhysicalPosition<f64>) -> Option<ResizeDirection> {
+        let window = self.window.as_ref().filter(|window| window.fullscreen().is_none() && !window.is_maximized())?;
+        let (size, edge) = (window.inner_size(), EDGE * window.scale_factor());
+        let (w, h) = (f64::from(size.width), f64::from(size.height));
+        let (left, right, top, bottom) = (at.x < edge, at.x >= w - edge, at.y < edge, at.y >= h - edge);
+        Some(match (left, right, top, bottom) {
+            (true, _, true, _) => ResizeDirection::NorthWest,
+            (_, true, true, _) => ResizeDirection::NorthEast,
+            (true, _, _, true) => ResizeDirection::SouthWest,
+            (_, true, _, true) => ResizeDirection::SouthEast,
+            (true, ..) => ResizeDirection::West,
+            (_, true, ..) => ResizeDirection::East,
+            (_, _, true, _) => ResizeDirection::North,
+            (_, _, _, true) => ResizeDirection::South,
+            _ => return None,
+        })
+    }
+
+    fn mouse_moved(&mut self, at: PhysicalPosition<f64>) {
+        let before = std::mem::replace(&mut self.mouse.at, at);
+        let edge = self.edge_at(at);
+        let (Some(window), Some(session)) = (&self.window, &mut self.session) else { return };
+        let Some(pressed) = self.mouse.pressed else {
+            window.set_cursor(edge.map_or(CursorIcon::Default, CursorIcon::from));
+            return;
+        };
+        if self.mouse.panning {
+            session.pan((at.x - before.x) as f32, (at.y - before.y) as f32);
+            window.request_redraw();
+        } else if apart(at, pressed, DRAG_FROM, window.scale_factor()) {
+            if matches!(session.shown(), Shown::Image(image) if !image.view.is_fit()) {
+                self.mouse.panning = true;
+                session.pan((at.x - pressed.x) as f32, (at.y - pressed.y) as f32);
+                window.request_redraw();
+            } else {
+                // There is nothing to pan, so the window moves. From here on the drag is the system's.
+                self.mouse.pressed = None;
+                let _ = window.drag_window();
+            }
+        }
+    }
+
+    fn mouse_button(&mut self, event_loop: &ActiveEventLoop, state: ElementState) {
+        let at = self.mouse.at;
+        if state == ElementState::Pressed {
+            match (self.edge_at(at), &self.window) {
+                (Some(edge), Some(window)) => drop(window.drag_resize_window(edge)),
+                _ => self.mouse.pressed = Some(at),
+            }
+            return;
+        }
+        let clicked = self.mouse.pressed.take().is_some() && !std::mem::take(&mut self.mouse.panning);
+        let (true, Some(window), Some(session)) = (clicked, &self.window, &self.session) else { return };
+        let (now, scale) = (Instant::now(), window.scale_factor());
+        let video = session.kind() == MediaKind::Video;
+        let double = self.mouse.last_click.take().is_some_and(|(then, there)| now - then < DOUBLE_CLICK && !apart(at, there, DRAG_FROM, scale));
+        if !double {
+            self.mouse.last_click = Some((now, at));
+        }
+        // At once, without waiting for a second click: that one plays or pauses back.
+        if video {
+            self.act(event_loop, Action::TogglePlay);
+        }
+        if double {
+            self.act(event_loop, Action::ToggleFullscreen);
+        }
+    }
+
+    fn wheel(&mut self, event_loop: &ActiveEventLoop, delta: MouseScrollDelta) {
+        let (Some(window), Some(session)) = (&self.window, &self.session) else { return };
+        let steps = match delta {
+            MouseScrollDelta::LineDelta(_, lines) => lines,
+            // (a touchpad: this many points are about one notch)
+            MouseScrollDelta::PixelDelta(by) => (by.y / (50.0 * window.scale_factor())) as f32,
+        };
+        let action = match session.kind() {
+            MediaKind::Video => Action::VolumeBy(f64::from(steps) * VOLUME_STEP),
+            MediaKind::Image => Action::Zoom { steps, at: Some((self.mouse.at.x as f32, self.mouse.at.y as f32)) },
+        };
+        self.act(event_loop, action);
     }
 
     /// Stops the app when something it cannot do without failed.
-    fn check(&mut self, event_loop: &ActiveEventLoop, result: Result<(), String>) {
-        if let Err(message) = result {
-            self.failed = Some(message);
+    fn check(&mut self, event_loop: &ActiveEventLoop) {
+        if self.failed.is_some() {
             event_loop.exit();
         }
+    }
+}
+
+impl Canvas {
+    /// The frame of a picture that its texture has, the first one when there is no texture yet.
+    fn shown_frame(&self, picture: &Arc<Picture>) -> usize {
+        self.textures.iter().find(|(other, ..)| Arc::ptr_eq(other, picture)).map_or(0, |(_, _, frame)| *frame)
     }
 }
 
 impl ApplicationHandler<Wake> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_none() {
-            let result = self.make_window(event_loop);
-            self.check(event_loop, result);
+            if let Err(message) = self.start(event_loop) {
+                self.failed = Some(message);
+            }
+            self.check(event_loop);
         }
     }
 
     fn new_events(&mut self, event_loop: &ActiveEventLoop, _cause: StartCause) {
-        if self.then_at.is_some_and(|at| Instant::now() >= at) {
+        let now = Instant::now();
+        if self.then_at.is_some_and(|at| now >= at) {
             self.then_at = None;
-            match self.options.then.take() {
-                Some(file) => self.open(&file),
-                None => event_loop.exit(),
+            match (self.options.then.take(), &mut self.session) {
+                (Some(file), Some(session)) => {
+                    session.open(&file, now);
+                    if session.opening_since().is_none() {
+                        self.redraw();
+                        self.opened(); // (it was ready)
+                    }
+                }
+                _ => event_loop.exit(),
             }
         }
-        if self.video_since.is_some_and(|since| since.elapsed() >= SHOW_ANYWAY) {
-            let result = self.update_video();
-            self.check(event_loop, result);
+        let Some(session) = &mut self.session else { return };
+        let tick = session.tick(now);
+        if session.opening_since().is_some_and(|since| now >= since + SHOW_ANYWAY) {
+            // It takes long. The window shows that the program is there.
+            self.appear(None);
+            self.update();
+        } else if tick {
+            self.redraw();
         }
+        self.check(event_loop);
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, _: Wake) {
-        while let Ok(result) = self.decoded.1.try_recv() {
-            let result = result.and_then(|picture| self.take_picture(picture).map_err(|e| e.to_string()));
-            self.check(event_loop, result);
-        }
-        let result = self.update_video();
-        self.check(event_loop, result);
+        self.update();
+        self.check(event_loop);
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
-            WindowEvent::KeyboardInput { event, .. }
-                if event.state == ElementState::Pressed && event.logical_key == Key::Named(NamedKey::Escape) =>
-            {
-                event_loop.exit();
-            }
-            WindowEvent::KeyboardInput { event, .. }
-                if event.state == ElementState::Pressed && event.logical_key == Key::Named(NamedKey::Space) =>
-            {
-                if let Some(player) = &self.player {
-                    player.send(Command::TogglePlay);
+            WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
+            WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                let Some(session) = &self.session else { return };
+                // (winit misses the letter of a key that is let go very quickly. The keyboard's layout has it too)
+                let key = match &event.logical_key {
+                    Key::Unidentified(_) => event.key_without_modifiers(),
+                    key => key.clone(),
+                };
+                let Some(action) = action_for_key(&key, self.modifiers, session.kind()) else { return };
+                let browses = matches!(action, Action::Next | Action::Previous);
+                let steady = matches!(action, Action::Zoom { .. } | Action::VolumeBy(_) | Action::SeekBy(_));
+                // A held key browses as fast as files open, so each of them is seen. Keys that switch something count once.
+                if event.repeat && !(steady || browses && session.opening_since().is_none()) {
+                    return;
                 }
+                self.act(event_loop, action);
             }
-            WindowEvent::RedrawRequested => {
-                let result = self.redraw().map_err(|e| e.to_string());
-                self.check(event_loop, result);
+            WindowEvent::CursorMoved { position, .. } => self.mouse_moved(position),
+            WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => self.mouse_button(event_loop, state),
+            WindowEvent::MouseWheel { delta, .. } => self.wheel(event_loop, delta),
+            WindowEvent::DroppedFile(path) => {
+                if let Some(session) = &mut self.session {
+                    session.open(&path, Instant::now());
+                }
+                self.update();
             }
-            WindowEvent::Resized(_) => {
-                if let Some(window) = &self.window {
+            WindowEvent::RedrawRequested => self.redraw(),
+            WindowEvent::Resized(size) => {
+                if let (Some(window), Some(session)) = (&self.window, &mut self.session) {
+                    session.resize((size.width, size.height), Instant::now());
                     window.request_redraw();
                 }
             }
             _ => {}
         }
+        self.check(event_loop);
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        // (a video that is still opening is looked at once more when its time is up, then only when mpv reports something)
-        let show_anyway = self.video_since.map(|since| since + SHOW_ANYWAY).filter(|at| *at > Instant::now());
-        let next = [self.then_at, show_anyway].into_iter().flatten().min();
+        let now = Instant::now();
+        let session = self.session.as_ref();
+        // (a file that is still opening is looked at once more when its time is up, then only when a thread reports something)
+        let show_anyway = session.and_then(Session::opening_since).map(|since| since + SHOW_ANYWAY).filter(|at| *at > now);
+        let next = [self.then_at, show_anyway, session.and_then(Session::next_tick)].into_iter().flatten().min();
         event_loop.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 
     fn exiting(&mut self, _: &ActiveEventLoop) {
-        if let Some(player) = &self.player {
+        // The window goes at once. mpv takes a moment longer, and nothing is lost if it never finishes.
+        if let Some(window) = &self.window {
+            window.set_visible(false);
+        }
+        crate::platform::end_process_after(LAST_MOMENT);
+        if let Some(player) = self.session.as_mut().and_then(Session::player) {
             self.pace.print(player);
         }
     }

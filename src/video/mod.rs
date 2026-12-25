@@ -52,6 +52,8 @@ pub struct Track {
 /// What is playing, as last reported.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PlayerState {
+    /// The file that the rest is about. `None` when nothing is open, or when mpv itself failed.
+    pub path: Option<PathBuf>,
     pub playing: bool,
     /// The last frame is shown and nothing follows.
     pub ended: bool,
@@ -78,6 +80,7 @@ pub struct PlayerState {
 impl Default for PlayerState {
     fn default() -> PlayerState {
         PlayerState {
+            path: None,
             playing: false,
             ended: false,
             position: 0.0,
@@ -145,7 +148,7 @@ impl Player {
         let theirs = shared.clone();
         std::thread::spawn(move || {
             if let Err(message) = control(&theirs, &inbox, output) {
-                theirs.state().error = Some(message);
+                *theirs.state() = PlayerState { error: Some(message), ..PlayerState::default() };
                 (theirs.wake)();
             }
         });
@@ -170,7 +173,8 @@ impl Player {
         self.shared.mpv.get().is_some()
     }
 
-    /// Lets mpv draw on the target's device. Files wait until this is done.
+    /// Lets mpv draw on the target's device. Files wait until this is done. After [`Player::detach`] the open file goes on
+    /// where it was.
     pub fn attach(&mut self, target: &VideoTarget) -> Result<(), String> {
         let mpv = *self.shared.mpv.get().ok_or("the video engine is not running yet")?;
         self.render = None; // (there can be only one at a time)
@@ -273,6 +277,8 @@ fn control(shared: &Shared, inbox: &Receiver<Message>, output: &[(&str, &str)]) 
         // subtitles beside the video, when their name starts with the video's
         ("sub-auto", "fuzzy"),
         ("hwdec", "auto"),
+        // an image stays (mpv gets the ones that no image decoder could read)
+        ("image-display-duration", "inf"),
     ];
     for (name, value) in options.iter().chain(output) {
         mpv.option(name, value)?;
@@ -290,6 +296,16 @@ fn control(shared: &Shared, inbox: &Receiver<Message>, output: &[(&str, &str)]) 
         // (first the messages: one may have come before `shared.mpv` was set, with nobody to wake)
         for message in inbox.try_iter() {
             let message = match message {
+                Message::Attached if attached => {
+                    // Another graphics device. mpv closed the picture with the old one, so the file is opened again.
+                    let (path, resume) = (shared.state().path.clone(), (file.position, file.paused));
+                    if let Some(path) = path
+                        && let Err(reason) = open(&mpv, shared, &mut file, &path, Some(resume))
+                    {
+                        shared.state().error = Some(reason);
+                    }
+                    continue;
+                }
                 Message::Attached => {
                     attached = true;
                     let Some(open) = waiting.take() else { continue };
@@ -412,25 +428,36 @@ impl File {
     }
 }
 
+/// Opens a file, at its start or where it was: seconds, and whether it was paused.
+fn open(mpv: &Mpv, shared: &Shared, file: &mut File, path: &Path, resume: Option<(f64, bool)>) -> Result<(), String> {
+    (file.entry, file.loaded, file.started) = (None, false, false);
+    {
+        let mut state = shared.state();
+        (state.path, state.error) = (Some(path.to_owned()), None);
+        file.report(&mut state);
+    }
+    // (a full path: a relative name could read as an option or an address)
+    let path = std::path::absolute(path).map_err(|e| e.to_string())?;
+    let path = path.to_str().ok_or("the file's name is not valid text")?;
+    let (seconds, paused) = resume.unwrap_or((0.0, false));
+    mpv.command(&["set", "pause", if paused { "yes" } else { "no" }])?;
+    let opened = mpv.command(&["loadfile", path, "replace", "-1", &format!("start={seconds}")])?;
+    file.entry = opened.get("playlist_entry_id").and_then(Value::int);
+    Ok(())
+}
+
 /// Does one command.
 fn run(mpv: &Mpv, shared: &Shared, file: &mut File, command: Command) -> Result<(), String> {
     let set = |name: &str, value: &str| mpv.command(&["set", name, value]).map(drop);
     match command {
-        Command::Open(path) => {
-            (file.entry, file.loaded, file.started) = (None, false, false);
-            shared.state().error = None;
-            file.report(&mut shared.state());
-            // (a full path: a relative name could read as an option or an address)
-            let path = std::path::absolute(&path).map_err(|e| e.to_string())?;
-            let path = path.to_str().ok_or("the file's name is not valid text")?;
-            set("pause", "no")?;
-            let opened = mpv.command(&["loadfile", path, "replace"])?;
-            file.entry = opened.get("playlist_entry_id").and_then(Value::int);
-            Ok(())
-        }
+        Command::Open(path) => open(mpv, shared, file, &path, None),
         Command::Stop => {
             (file.entry, file.loaded, file.started) = (None, false, false);
-            file.report(&mut shared.state());
+            {
+                let mut state = shared.state();
+                (state.path, state.error) = (None, None);
+                file.report(&mut state);
+            }
             mpv.command(&["stop"]).map(drop)
         }
         Command::TogglePlay if file.ended => {

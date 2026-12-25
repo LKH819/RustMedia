@@ -16,7 +16,7 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
 use windows::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
-use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes, TerminateProcess};
 use windows::Win32::System::Variant::VT_UI2;
 use windows::core::{HSTRING, Interface, w};
 
@@ -35,6 +35,16 @@ pub fn process_age() -> Duration {
         // (FILETIME counts 100 ns steps)
         Duration::from_nanos(ticks(GetSystemTimePreciseAsFileTime()).saturating_sub(ticks(created)) * 100)
     }
+}
+
+/// Ends this process after a time, whatever its threads are doing then. For a process that is ending anyway: a graphics driver
+/// or mpv that is stuck must not leave it behind, unseen.
+pub fn end_process_after(time: Duration) {
+    std::thread::spawn(move || {
+        std::thread::sleep(time);
+        // SAFETY: no pointers; the handle is this process's own pseudo handle. No file is ever written, so none is left half done.
+        let _ = unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+    });
 }
 
 /// Sends what the program prints to the terminal it was started from, if there was one. A windowed program has no output

@@ -1,0 +1,695 @@
+//! What is open, without the window: the folder, the pictures and the player, and what each action does to them.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crate::actions::Action;
+use crate::folder::Folder;
+use crate::gpu::Filter;
+use crate::image::{DecodeFn, Detail, Loaded, Loader, Picture};
+use crate::media::{MediaKind, kind_by_name};
+use crate::timings::mark;
+use crate::video::{Command, Player, PlayerState};
+use crate::view::View;
+
+/// How much memory the pictures kept ready may take.
+const CACHE_BYTES: usize = 512 << 20;
+/// A file that takes longer than this to open gets its window without a picture.
+pub const SHOW_ANYWAY: Duration = Duration::from_millis(500);
+/// A new preview is made this long after the window's size last changed.
+const REFIT_AFTER: Duration = Duration::from_millis(150);
+/// The least time between seeks while the timeline is dragged.
+const SEEK_EVERY: Duration = Duration::from_millis(80);
+/// The speeds that Slower and Faster go through.
+const SPEEDS: [f64; 9] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0];
+
+/// Called from any thread when there is something for [`Session::update`].
+pub type Wake = Arc<dyn Fn() + Send + Sync>;
+
+/// How a session gets its player. Tests give one without sound.
+pub type MakePlayer = Box<dyn Fn(Wake) -> Player>;
+
+/// What the window shows.
+pub enum Shown {
+    Nothing,
+    Image(Image),
+    /// mpv's picture. `still`: an image that only mpv could read, so there is nothing to play.
+    Video { still: bool },
+    /// Why the file could not be opened.
+    Error(String),
+}
+
+/// An image that is shown.
+pub struct Image {
+    path: PathBuf,
+    pub view: View,
+    size: (u32, u32),
+    /// Made for the window.
+    preview: Option<Arc<Picture>>,
+    /// Everything in the file.
+    full: Option<Arc<Picture>>,
+    /// Which frame of an animation shows, and until when.
+    frame: usize,
+    next_frame: Option<Instant>,
+}
+
+/// What to draw of an image.
+pub struct Layer {
+    pub picture: Arc<Picture>,
+    pub frame: usize,
+    /// Where the picture's own corners are in the window, from its top left clockwise.
+    pub corners: [[f32; 2]; 4],
+    pub filter: Filter,
+}
+
+impl Image {
+    fn new(path: PathBuf, picture: Arc<Picture>, window: (u32, u32), now: Instant) -> Image {
+        let view = View::new(picture.size, window);
+        let mut image = Image { path, view, size: picture.size, preview: None, full: None, frame: 0, next_frame: None };
+        image.take(picture, window, now);
+        image
+    }
+
+    /// Takes a picture of the same file.
+    fn take(&mut self, picture: Arc<Picture>, window: (u32, u32), now: Instant) {
+        if picture.size != self.size {
+            // (the file was changed)
+            *self = Image::new(self.path.clone(), picture, window, now);
+            return;
+        }
+        if picture.detail == Detail::Preview {
+            self.preview = Some(picture);
+            return;
+        }
+        (self.frame, self.next_frame) = (0, picture.frames.get(1).map(|_| now + picture.frames[0].delay));
+        self.full = Some(picture);
+    }
+
+    /// The image's own size.
+    pub fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
+    /// The best picture there is for the way it is seen now.
+    pub fn layer(&self) -> Option<Layer> {
+        let pixels = |picture: &Picture| (picture.frames[0].width, picture.frames[0].height);
+        let animated = self.next_frame.is_some();
+        let picture = match (&self.preview, &self.full) {
+            // One pixel of it is one pixel of the screen: nothing is sharper.
+            (Some(preview), _) if !animated && self.view.suits(pixels(preview)) => preview,
+            (_, Some(full)) => full,
+            (preview, None) => preview.as_ref()?,
+        };
+        // Above twice its size, a person looks at pixels, not at the picture.
+        let filter = if self.view.scale() > 2.0 { Filter::Nearest } else { Filter::Linear };
+        let frame = if picture.frames.len() > 1 { self.frame } else { 0 };
+        Some(Layer { corners: self.view.corners(pixels(picture)), picture: picture.clone(), frame, filter })
+    }
+
+    /// Goes to the animation's next frame when it is time.
+    fn tick(&mut self, now: Instant) -> bool {
+        let (Some(at), Some(full)) = (self.next_frame, &self.full) else { return false };
+        if now < at {
+            return false;
+        }
+        self.frame = (self.frame + 1) % full.frames.len();
+        // (after a pause, such as a minimised window, it goes on from here rather than catching up)
+        self.next_frame = Some((at + full.frames[self.frame].delay).max(now));
+        true
+    }
+}
+
+/// A file that was asked for and is not shown yet.
+struct Opening {
+    path: PathBuf,
+    since: Instant,
+    /// mpv opens it. Otherwise the image decoders do.
+    by_player: bool,
+    /// What the image decoders said, when mpv is only the last try.
+    first_error: Option<String>,
+}
+
+/// See the module.
+pub struct Session {
+    wake: Wake,
+    make_player: MakePlayer,
+    /// Made when the first video is opened, never for an image.
+    player: Option<Player>,
+    loader: Loader,
+    folder: Option<Folder>,
+    opening: Option<Opening>,
+    shown: Shown,
+    /// The window's size, or before there is one, the most it can have.
+    window: (u32, u32),
+    /// When to ask for a preview of the window's new size.
+    refit_at: Option<Instant>,
+    last_seek: Option<Instant>,
+    // These belong to the person, not to a file or to mpv, so they are kept here.
+    volume: f64,
+    muted: bool,
+    speed: f64,
+}
+
+impl Session {
+    pub fn new(window: (u32, u32), decode: DecodeFn, make_player: MakePlayer, wake: Wake) -> Session {
+        Session {
+            loader: Loader::new(decode, CACHE_BYTES, wake.clone()),
+            wake,
+            make_player,
+            player: None,
+            folder: None,
+            opening: None,
+            shown: Shown::Nothing,
+            window,
+            refit_at: None,
+            last_seek: None,
+            volume: 100.0,
+            muted: false,
+            speed: 1.0,
+        }
+    }
+
+    /// Opens a file, and lists the folder it is in.
+    pub fn open(&mut self, path: &Path, now: Instant) {
+        let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+        match &mut self.folder {
+            Some(folder) if folder.holds(&path) => folder.go_to(&path),
+            _ => self.folder = Some(Folder::open(&path, self.wake.clone())),
+        }
+        self.start(path, now);
+    }
+
+    /// Opens the folder's current file.
+    fn start(&mut self, path: PathBuf, now: Instant) {
+        mark("requested");
+        let by_player = kind_by_name(&path) == Some(MediaKind::Video);
+        self.refit_at = None;
+        self.opening = Some(Opening { path: path.clone(), since: now, by_player, first_error: None });
+        if by_player {
+            self.play(path);
+        } else {
+            if let Some(player) = &self.player {
+                player.send(Command::Stop);
+            }
+            if let Some(picture) = self.loader.cached(&path, self.window) {
+                self.show_picture(path, picture, now);
+            }
+        }
+        self.request();
+    }
+
+    fn play(&mut self, path: PathBuf) {
+        let player = self.player.get_or_insert_with(|| {
+            let player = (self.make_player)(self.wake.clone());
+            player.send(Command::SetVolume(self.volume));
+            player.send(Command::SetMute(self.muted));
+            player.send(Command::SetSpeed(self.speed));
+            player
+        });
+        player.send(Command::Open(path));
+    }
+
+    /// Asks for what is needed now: the open image for the room it has, then the images beside it.
+    fn request(&mut self) {
+        let Some(folder) = &self.folder else { return };
+        let neighbours = folder.neighbours().map(|path| path.filter(|path| kind_by_name(path) == Some(MediaKind::Image)));
+        let path = folder.current();
+        let room = match &self.shown {
+            Shown::Image(image) if image.path == path => image.view.room(),
+            _ => self.window,
+        };
+        let by_player = self.opening.as_ref().map_or(matches!(self.shown, Shown::Video { .. }), |opening| opening.by_player);
+        self.loader.show((!by_player).then_some((path, room)), neighbours, self.window);
+    }
+
+    /// Takes in what other threads have done. True when the window has to be drawn again.
+    pub fn update(&mut self, now: Instant) -> bool {
+        let mut changed = false;
+        if self.folder.as_mut().is_some_and(Folder::poll) {
+            self.request();
+            changed = true;
+        }
+        for loaded in self.loader.poll() {
+            changed |= self.take(loaded, now);
+        }
+        changed | self.follow_player(now)
+    }
+
+    fn take(&mut self, loaded: Loaded, now: Instant) -> bool {
+        let shown = matches!(&self.shown, Shown::Image(image) if image.path == loaded.path);
+        match loaded.result {
+            Ok(picture) => {
+                self.show_picture(loaded.path, picture, now);
+                true
+            }
+            // (it is on the screen already. It may have been deleted since, and is still worth looking at)
+            Err(_) if shown => false,
+            Err(reason) => {
+                let Some(opening) = self.opening.as_mut().filter(|opening| opening.path == loaded.path && !opening.by_player) else {
+                    return false;
+                };
+                if loaded.readable {
+                    // No image decoder knows it. mpv has many of its own.
+                    (opening.by_player, opening.first_error) = (true, Some(reason));
+                    self.play(loaded.path);
+                    return false;
+                }
+                self.fail(reason);
+                true
+            }
+        }
+    }
+
+    fn show_picture(&mut self, path: PathBuf, picture: Arc<Picture>, now: Instant) {
+        match &mut self.shown {
+            Shown::Image(image) if image.path == path => image.take(picture, self.window, now),
+            shown => *shown = Shown::Image(Image::new(path, picture, self.window, now)),
+        }
+        self.opening = None;
+    }
+
+    fn fail(&mut self, reason: String) {
+        self.opening = None;
+        self.shown = Shown::Error(reason);
+    }
+
+    /// Looks at how far mpv is with the file it was given.
+    fn follow_player(&mut self, now: Instant) -> bool {
+        let Some(player) = &self.player else { return false };
+        let state = player.state();
+        let Some(opening) = self.opening.as_ref().filter(|opening| opening.by_player) else {
+            let playing = matches!(self.shown, Shown::Video { .. });
+            if let Some(reason) = state.error.filter(|_| playing) {
+                self.fail(reason);
+                return true;
+            }
+            return false;
+        };
+        // (mpv may still be at the file before this one. Without any file, the error is about mpv itself)
+        let same = state.path.as_ref() == Some(&opening.path);
+        if let Some(reason) = state.error.filter(|_| same || state.path.is_none()) {
+            let reason = opening.first_error.clone().unwrap_or(reason);
+            self.fail(reason);
+            return true;
+        }
+        // (mpv takes nearly anything for a picture, and then ends without one)
+        if let Some(reason) = opening.first_error.clone().filter(|_| same && state.ended && state.size.is_none()) {
+            self.fail(reason);
+            return true;
+        }
+        // (a file with sound only never has a size)
+        if same && (state.size.is_some() || (state.playing && now >= opening.since + SHOW_ANYWAY)) {
+            self.shown = Shown::Video { still: opening.first_error.is_some() };
+            self.opening = None;
+            return true;
+        }
+        false
+    }
+
+    /// mpv has a frame of the file that is opening. From now on the window shows mpv's picture: mpv says no more about the
+    /// file until the frame was taken.
+    pub fn frame_arrived(&mut self) {
+        if let Some(opening) = self.opening.as_ref().filter(|opening| opening.by_player)
+            && self.player.as_ref().is_some_and(|player| player.state().path.as_ref() == Some(&opening.path))
+        {
+            self.shown = Shown::Video { still: opening.first_error.is_some() };
+        }
+    }
+
+    /// Does an action. Returns false for the ones that are the window's to do.
+    pub fn act(&mut self, action: Action, now: Instant) -> bool {
+        match action {
+            Action::Next | Action::Previous => {
+                let folder = self.folder.as_mut();
+                let path = folder.and_then(|folder| if action == Action::Next { folder.go_next() } else { folder.go_previous() });
+                if let Some(path) = path {
+                    self.start(path, now);
+                }
+            }
+            Action::Zoom { .. } | Action::Fit | Action::ActualSize | Action::Rotate(_) => self.change_view(action, now),
+            Action::ToggleFullscreen | Action::Back | Action::Minimize | Action::ToggleMaximize | Action::Close => return false,
+            _ => self.control_player(action, now),
+        }
+        true
+    }
+
+    fn change_view(&mut self, action: Action, now: Instant) {
+        let middle = (self.window.0 as f32 / 2.0, self.window.1 as f32 / 2.0);
+        let Shown::Image(image) = &mut self.shown else { return };
+        match action {
+            Action::Zoom { steps, at } => image.view.zoom(steps, at.unwrap_or(middle)),
+            Action::Fit => image.view.fit(),
+            Action::ActualSize => image.view.actual_size(),
+            Action::Rotate(turns) => {
+                image.view.rotate(turns);
+                // (turned, it has another room)
+                self.refit_at = Some(now);
+            }
+            _ => {}
+        }
+    }
+
+    fn control_player(&mut self, action: Action, now: Instant) {
+        let Some(player) = self.player.as_ref().filter(|_| matches!(self.shown, Shown::Video { still: false })) else { return };
+        let command = match action {
+            Action::TogglePlay => Command::TogglePlay,
+            Action::SeekBy(seconds) => Command::SeekBy(seconds),
+            Action::SeekTo { seconds, exact } => {
+                if !exact && self.last_seek.is_some_and(|last| now < last + SEEK_EVERY) {
+                    return;
+                }
+                self.last_seek = Some(now);
+                Command::SeekTo { seconds, exact }
+            }
+            Action::VolumeBy(_) | Action::SetVolume(_) => {
+                let volume = if let Action::SetVolume(volume) = action { volume } else { self.volume };
+                let by = if let Action::VolumeBy(by) = action { by } else { 0.0 };
+                self.volume = (volume + by).clamp(0.0, 100.0);
+                Command::SetVolume(self.volume)
+            }
+            Action::ToggleMute => {
+                self.muted = !self.muted;
+                Command::SetMute(self.muted)
+            }
+            Action::Faster | Action::Slower => {
+                let speed = if action == Action::Faster {
+                    SPEEDS.into_iter().find(|speed| *speed > self.speed)
+                } else {
+                    SPEEDS.into_iter().rev().find(|speed| *speed < self.speed)
+                };
+                self.speed = speed.unwrap_or(self.speed);
+                Command::SetSpeed(self.speed)
+            }
+            Action::NextAudio => {
+                let tracks = player.state().audio;
+                let now = tracks.iter().position(|track| track.selected).map_or(0, |at| at + 1);
+                let Some(next) = tracks.get(now).or(tracks.first()) else { return };
+                Command::SelectAudio(next.id)
+            }
+            Action::NextSubtitle => {
+                // (after the last one comes none, and after none the first)
+                let tracks = player.state().subtitles;
+                let now = tracks.iter().position(|track| track.selected).map_or(0, |at| at + 1);
+                Command::SelectSubtitle(tracks.get(now).map(|track| track.id))
+            }
+            Action::SelectAudio(id) => Command::SelectAudio(id),
+            Action::SelectSubtitle(id) => Command::SelectSubtitle(id),
+            _ => return,
+        };
+        player.send(command);
+    }
+
+    /// Starts without sound.
+    pub fn mute(&mut self) {
+        self.muted = true;
+    }
+
+    /// Follows the window's size. A minimised window has none, and changes nothing.
+    pub fn resize(&mut self, window: (u32, u32), now: Instant) {
+        if window.0 == 0 || window.1 == 0 || window == self.window {
+            return;
+        }
+        self.window = window;
+        if let Shown::Image(image) = &mut self.shown {
+            image.view.set_window(window);
+        }
+        self.refit_at = Some(now + REFIT_AFTER);
+    }
+
+    /// Does what is due. True when the window has to be drawn again.
+    pub fn tick(&mut self, now: Instant) -> bool {
+        if self.refit_at.is_some_and(|at| now >= at) {
+            self.refit_at = None;
+            self.request();
+        }
+        if let Shown::Image(image) = &mut self.shown { image.tick(now) } else { false }
+    }
+
+    /// When [`Session::tick`] has something to do.
+    pub fn next_tick(&self) -> Option<Instant> {
+        let next_frame = if let Shown::Image(image) = &self.shown { image.next_frame } else { None };
+        [self.refit_at, next_frame].into_iter().flatten().min()
+    }
+
+    /// What the window shows.
+    pub fn shown(&self) -> &Shown {
+        &self.shown
+    }
+
+    /// Moves the image that is shown by a distance on the screen.
+    pub fn pan(&mut self, dx: f32, dy: f32) {
+        if let Shown::Image(image) = &mut self.shown {
+            image.view.pan(dx, dy);
+        }
+    }
+
+    /// Since when a file is being opened, if one is.
+    pub fn opening_since(&self) -> Option<Instant> {
+        self.opening.as_ref().map(|opening| opening.since)
+    }
+
+    /// The name of the file that was asked for last.
+    pub fn name(&self) -> String {
+        let name = self.folder.as_ref().and_then(|folder| folder.current().file_name());
+        name.map_or_else(String::new, |name| name.to_string_lossy().into_owned())
+    }
+
+    /// Its number in the folder, from 1, and how many there are.
+    pub fn position(&self) -> Option<(usize, usize)> {
+        self.folder.as_ref()?.position()
+    }
+
+    /// Which keys count now.
+    pub fn kind(&self) -> MediaKind {
+        if matches!(self.shown, Shown::Video { still: false }) { MediaKind::Video } else { MediaKind::Image }
+    }
+
+    /// The pictures beside the one that is shown, as far as they are ready.
+    pub fn neighbours(&mut self) -> Vec<Arc<Picture>> {
+        let paths = self.folder.as_ref().map_or([None, None], Folder::neighbours);
+        paths.into_iter().flatten().filter_map(|path| self.loader.cached(&path, self.window)).collect()
+    }
+
+    /// What plays, with the person's own settings. `None` when no video is shown.
+    pub fn player_state(&self) -> Option<PlayerState> {
+        let player = self.player.as_ref().filter(|_| self.kind() == MediaKind::Video)?;
+        // (mpv says the same a moment later. This way a control never jumps back while it is dragged)
+        Some(PlayerState { volume: self.volume, muted: self.muted, speed: self.speed, ..player.state() })
+    }
+
+    /// The player, to draw its frames.
+    pub fn player(&mut self) -> Option<&mut Player> {
+        self.player.as_mut()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A session on a folder with copies of test files, as (file, its new name).
+    fn session(files: &[(&str, &str)]) -> (Session, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        for (file, name) in files {
+            let media = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/media");
+            std::fs::copy(media.join(file), dir.path().join(name)).unwrap();
+        }
+        let player: MakePlayer = Box::new(|wake| Player::load_for_tests(true, wake));
+        (Session::new((800, 600), Arc::new(crate::image::decode), player, Arc::new(|| {})), dir)
+    }
+
+    #[track_caller]
+    fn wait_for(session: &mut Session, what: &str, done: impl Fn(&Session) -> bool) {
+        let start = Instant::now();
+        loop {
+            session.update(Instant::now());
+            session.tick(Instant::now());
+            if done(session) {
+                return;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "no {what}: {:?}", session.player.as_ref().map(Player::state));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn act(session: &mut Session, action: Action) {
+        assert!(session.act(action, Instant::now()));
+    }
+
+    fn image_named(name: &str) -> impl Fn(&Session) -> bool + '_ {
+        move |session| matches!(&session.shown, Shown::Image(image) if image.path.ends_with(name)) && session.position().is_some()
+    }
+
+    fn state(session: &Session) -> PlayerState {
+        session.player.as_ref().unwrap().state()
+    }
+
+    fn playing(session: &Session) -> bool {
+        matches!(session.shown, Shown::Video { still: false }) && session.opening.is_none() && state(session).playing
+    }
+
+    #[test]
+    fn missing_file_keeps_browsing() {
+        let (mut session, dir) = session(&[("photo.jpg", "1.jpg"), ("photo.jpg", "2.jpg"), ("photo.jpg", "3.jpg")]);
+        session.open(&dir.path().join("1.jpg"), Instant::now());
+        wait_for(&mut session, "first image", image_named("1.jpg"));
+        // (Windows deletes no file that is being read, and the neighbour may be read just now)
+        wait_for(&mut session, "deletion", |_| std::fs::remove_file(dir.path().join("2.jpg")).is_ok());
+        act(&mut session, Action::Next);
+        // (it may have been decoded before it was deleted. Then it is shown, which is no worse)
+        wait_for(&mut session, "second file", |s| s.opening.is_none());
+        assert_eq!(session.name(), "2.jpg");
+        wait_for(&mut session, "new list", |s| s.folder.as_ref().unwrap().position().is_none());
+        act(&mut session, Action::Next);
+        wait_for(&mut session, "third image", image_named("3.jpg"));
+        act(&mut session, Action::Previous);
+        wait_for(&mut session, "first image again", image_named("1.jpg"));
+        assert!(session.player.is_none(), "an image loaded mpv");
+    }
+
+    #[test]
+    fn a_file_that_is_gone_shows_why() {
+        let (mut session, dir) = session(&[("photo.jpg", "1.jpg")]);
+        session.open(&dir.path().join("0.jpg"), Instant::now());
+        wait_for(&mut session, "error", |s| matches!(s.shown, Shown::Error(_)));
+        assert_eq!(session.name(), "0.jpg");
+        assert!(session.player.is_none(), "mpv was asked for a file that is not there");
+        wait_for(&mut session, "list", |s| s.folder.as_ref().unwrap().neighbours()[0].is_some());
+        act(&mut session, Action::Next);
+        wait_for(&mut session, "next image", image_named("1.jpg"));
+    }
+
+    #[test]
+    fn a_file_nothing_can_read_shows_the_image_decoders_reason() {
+        let (mut session, dir) = session(&[("photo.jpg", "2.jpg")]);
+        std::fs::write(dir.path().join("1.jpg"), "this is text").unwrap();
+        session.open(&dir.path().join("1.jpg"), Instant::now());
+        wait_for(&mut session, "error", |s| matches!(s.shown, Shown::Error(_)));
+        let Shown::Error(reason) = &session.shown else { unreachable!() };
+        assert!(reason.contains("not an image") || reason.contains("damaged") || reason.contains("no decoder"), "{reason}");
+        act(&mut session, Action::Next);
+        wait_for(&mut session, "next image", image_named("2.jpg"));
+    }
+
+    #[test]
+    fn an_image_only_mpv_can_read_is_shown_without_controls() {
+        let (mut session, dir) = session(&[("clip.mp4", "strange.jpg")]);
+        session.open(&dir.path().join("strange.jpg"), Instant::now());
+        wait_for(&mut session, "mpv's picture", |s| matches!(s.shown, Shown::Video { still: true }) && s.opening.is_none());
+        assert_eq!(session.kind(), MediaKind::Image);
+        assert!(session.player_state().is_none());
+    }
+
+    #[test]
+    fn neighbours_are_ready_and_an_animation_moves() {
+        let (mut session, dir) = session(&[("photo.png", "1.png"), ("anim.gif", "2.gif")]);
+        session.open(&dir.path().join("1.png"), Instant::now());
+        wait_for(&mut session, "first image", image_named("1.png"));
+        let neighbour = dir.path().join("2.gif");
+        let start = Instant::now();
+        while session.loader.cached(&neighbour, (800, 600)).is_none() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            session.update(Instant::now());
+        }
+        act(&mut session, Action::Next);
+        assert!(image_named("2.gif")(&session), "the neighbour was not shown at once");
+        wait_for(&mut session, "second frame", |s| matches!(&s.shown, Shown::Image(image) if image.frame == 1));
+        wait_for(&mut session, "first frame again", |s| matches!(&s.shown, Shown::Image(image) if image.frame == 0));
+    }
+
+    #[test]
+    fn a_smaller_window_gets_its_own_preview() {
+        let (mut session, dir) = session(&[("photo.png", "1.png")]);
+        session.open(&dir.path().join("1.png"), Instant::now());
+        wait_for(&mut session, "image", image_named("1.png"));
+        let width = |session: &Session| {
+            let Shown::Image(image) = &session.shown else { return 0 };
+            image.layer().map_or(0, |layer| layer.picture.frames[0].width)
+        };
+        assert_eq!(width(&session), 64);
+        session.resize((32, 32), Instant::now());
+        wait_for(&mut session, "preview", |s| width(s) == 32);
+        act(&mut session, Action::ActualSize);
+        assert_eq!(width(&session), 64);
+        act(&mut session, Action::Zoom { steps: 5.0, at: None });
+        let Shown::Image(image) = &session.shown else { unreachable!() };
+        assert_eq!(image.layer().unwrap().filter, Filter::Nearest);
+    }
+
+    #[test]
+    fn speed_and_volume_have_steps_and_ends() {
+        let (mut session, dir) = session(&[("clip.mp4", "1.mp4")]);
+        session.open(&dir.path().join("1.mp4"), Instant::now());
+        wait_for(&mut session, "video", playing);
+        let mut speeds = |action: Action, times: usize| -> Vec<f64> {
+            (0..times)
+                .map(|_| {
+                    act(&mut session, action);
+                    session.player_state().unwrap().speed
+                })
+                .collect()
+        };
+        assert_eq!(speeds(Action::Faster, 6), [1.25, 1.5, 2.0, 3.0, 4.0, 4.0]);
+        assert_eq!(speeds(Action::Slower, 9), [3.0, 2.0, 1.5, 1.25, 1.0, 0.75, 0.5, 0.25, 0.25]);
+        for (from, by, to) in [(98.0, 5.0, 100.0), (3.0, -5.0, 0.0), (50.0, 5.0, 55.0)] {
+            act(&mut session, Action::SetVolume(from));
+            act(&mut session, Action::VolumeBy(by));
+            assert_eq!(session.player_state().unwrap().volume, to);
+        }
+        act(&mut session, Action::ToggleMute);
+        wait_for(&mut session, "mpv's settings", |s| {
+            let state = state(s);
+            (state.speed, state.volume, state.muted) == (0.25, 55.0, true)
+        });
+    }
+
+    #[test]
+    fn tracks_take_turns() {
+        let (mut session, dir) = session(&[("tracks.mkv", "1.mkv")]);
+        session.open(&dir.path().join("1.mkv"), Instant::now());
+        let audio = |session: &Session| state(session).audio.into_iter().find(|track| track.selected).map(|track| track.title);
+        let subtitle = |session: &Session| state(session).subtitles.iter().any(|track| track.selected);
+        wait_for(&mut session, "tracks", |s| playing(s) && audio(s).is_some());
+        act(&mut session, Action::TogglePlay);
+        for title in ["Commentary", "English"] {
+            act(&mut session, Action::NextAudio);
+            wait_for(&mut session, title, |s| audio(s).as_deref() == Some(title));
+        }
+        let before = subtitle(&session);
+        for wanted in [!before, before] {
+            act(&mut session, Action::NextSubtitle);
+            wait_for(&mut session, "subtitle change", |s| subtitle(s) == wanted);
+        }
+    }
+
+    #[test]
+    fn a_video_stops_when_an_image_follows() {
+        let (mut session, dir) = session(&[("clip.mp4", "1.mp4"), ("photo.jpg", "2.jpg"), ("silent.webm", "3.webm")]);
+        session.open(&dir.path().join("1.mp4"), Instant::now());
+        wait_for(&mut session, "video", |s| playing(s) && s.position().is_some());
+        act(&mut session, Action::Next);
+        wait_for(&mut session, "image", image_named("2.jpg"));
+        wait_for(&mut session, "silence", |s| state(s).path.is_none() && !state(s).playing);
+        act(&mut session, Action::Next);
+        wait_for(&mut session, "other video", playing);
+        act(&mut session, Action::Previous);
+        wait_for(&mut session, "image again", image_named("2.jpg"));
+    }
+
+    #[test]
+    fn dragging_the_timeline_does_not_flood_mpv() {
+        let (mut session, dir) = session(&[("clip.mp4", "1.mp4")]);
+        session.open(&dir.path().join("1.mp4"), Instant::now());
+        wait_for(&mut session, "video", playing);
+        let start = Instant::now();
+        let seek = |session: &mut Session, after: u64, exact| {
+            session.act(Action::SeekTo { seconds: 1.0, exact }, start + Duration::from_millis(after));
+            session.last_seek.unwrap() - start
+        };
+        assert_eq!(seek(&mut session, 0, false), Duration::ZERO);
+        assert_eq!(seek(&mut session, 79, false), Duration::ZERO);
+        assert_eq!(seek(&mut session, 80, false), Duration::from_millis(80));
+        assert_eq!(seek(&mut session, 90, true), Duration::from_millis(90), "the last one always counts");
+    }
+}

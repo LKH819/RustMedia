@@ -279,7 +279,15 @@ fn make_device() -> Result<(ID3D11Device, ID3D11DeviceContext), GpuError> {
             )
         };
         match (result, device, context) {
-            (Ok(()), Some(device), Some(context)) => return Ok((device, context)),
+            (Ok(()), Some(device), Some(context)) => {
+                // mpv's decoder, in its own thread, turns this lock on when it starts. This thread may be drawing just then, and
+                // would leave a lock that it never entered. It is on from the start instead.
+                if let Ok(lock) = context.cast::<ID3D11Multithread>() {
+                    // SAFETY: the context is alive, and nobody else has it yet.
+                    let _ = unsafe { lock.SetMultithreadProtected(true) };
+                }
+                return Ok((device, context));
+            }
             (result, ..) => last = result.err(),
         }
     }

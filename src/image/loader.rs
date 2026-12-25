@@ -8,6 +8,7 @@ use std::time::SystemTime;
 
 use super::{Detail, Picture};
 use crate::platform;
+use crate::view::{close_to, fit_size};
 
 /// Threads that decode.
 const WORKERS: usize = 4;
@@ -22,6 +23,13 @@ pub struct Loaded {
     pub path: PathBuf,
     pub detail: Detail,
     pub result: Result<Arc<Picture>, String>,
+    /// Whether there is a file with something in it. When there is, another program may still make sense of it.
+    pub readable: bool,
+}
+
+/// Whether a picture is what a window with this room for it needs.
+fn suits(picture: &Picture, room: (u32, u32)) -> bool {
+    picture.frames.first().is_some_and(|frame| close_to((frame.width, frame.height), fit_size(picture.size, room)))
 }
 
 /// What a file looked like from outside when it was read. When this changes, the file has to be read again.
@@ -39,7 +47,6 @@ impl Stamp {
 /// A picture that is kept.
 struct Kept {
     path: PathBuf,
-    fit: (u32, u32),
     stamp: Stamp,
     picture: Arc<Picture>,
 }
@@ -98,21 +105,23 @@ impl Loader {
         Loader { shared, results }
     }
 
-    /// Makes `path` the file that is shown, in a window of size `fit`: its preview is read first, then the full picture, then
-    /// previews of the neighbours. What was still waiting for other files is dropped.
+    /// Makes `shown` the file that is shown, with the room there is for it: its preview is read first, then the full picture,
+    /// then previews of the neighbours, for a window of size `window`. What was still waiting for other files is dropped.
+    /// `None` when the file that is shown is not an image.
     ///
     /// The window thread calls this, so it touches no file. For the same file in a window of another size only the preview is
     /// read again, once the full picture was there.
-    pub fn show(&mut self, path: &Path, fit: (u32, u32), neighbours: [Option<PathBuf>; 2]) {
+    pub fn show(&mut self, shown: Option<(&Path, (u32, u32))>, neighbours: [Option<PathBuf>; 2], window: (u32, u32)) {
         let mut state = self.shared.state();
+        let path = shown.map_or(Path::new(""), |(path, _)| path);
         if state.shown != path {
             state.shown = path.to_owned();
             state.whole = None;
         }
         state.queue.clear();
-        let job = |path: &Path, detail, neighbour| Job { path: path.to_owned(), room: fit, detail, neighbour };
-        let mut jobs = vec![job(path, Detail::Preview, false)];
-        jobs.extend(neighbours.iter().flatten().map(|path| job(path, Detail::Preview, true)));
+        let job = |path: &Path, room, neighbour| Job { path: path.to_owned(), room, detail: Detail::Preview, neighbour };
+        let mut jobs: Vec<Job> = shown.map(|(path, room)| job(path, room, false)).into_iter().collect();
+        jobs.extend(neighbours.iter().flatten().map(|path| job(path, window, true)));
         // (what a worker has in hand already is not started again)
         jobs.retain(|job| !state.running.iter().any(|running| Job { neighbour: job.neighbour, ..running.clone() } == *job));
         state.queue.extend(jobs);
@@ -120,12 +129,12 @@ impl Loader {
         self.shared.work.notify_all();
     }
 
-    /// A picture that is ready for a window of size `fit`, to be shown at once.
+    /// A picture that is ready for this room, to be shown at once.
     ///
     /// The window thread calls this, so it touches no file. [`Loader::show`] looks whether the file has changed since.
-    pub fn cached(&mut self, path: &Path, fit: (u32, u32)) -> Option<Arc<Picture>> {
+    pub fn cached(&mut self, path: &Path, room: (u32, u32)) -> Option<Arc<Picture>> {
         let mut state = self.shared.state();
-        let at = state.kept.iter().position(|kept| kept.path == path && kept.fit == fit)?;
+        let at = state.kept.iter().position(|kept| kept.path == path && suits(&kept.picture, room))?;
         let kept = state.kept.remove(at);
         let picture = kept.picture.clone();
         state.kept.push(kept);
@@ -209,17 +218,17 @@ fn run(shared: &Shared, job: &Job) {
         let mut state = shared.state();
         if state.shown == job.path {
             state.whole = stamp;
-            shared.hand_out(Loaded { path: job.path.clone(), detail: Detail::Full, result });
+            shared.hand_out(Loaded { path: job.path.clone(), detail: Detail::Full, result, readable: stamp.is_some() });
         }
         return;
     }
 
-    let known = |kept: &&Kept| kept.path == job.path && kept.fit == job.room && Some(kept.stamp) == stamp;
+    let known = |kept: &&Kept| kept.path == job.path && suits(&kept.picture, job.room) && Some(kept.stamp) == stamp;
     let ready = shared.state().kept.iter().find(known).map(|kept| kept.picture.clone());
     let result = ready.map_or_else(|| (shared.decode)(&job.path, Some(job.room)).map(Arc::new), Ok);
     let mut state = shared.state();
     if let (Ok(picture), Some(stamp)) = (&result, stamp) {
-        let kept = Kept { path: job.path.clone(), fit: job.room, stamp, picture: picture.clone() };
+        let kept = Kept { path: job.path.clone(), stamp, picture: picture.clone() };
         state.keep(kept, shared.cache_bytes);
     }
     if state.shown != job.path {
@@ -233,7 +242,9 @@ fn run(shared: &Shared, job: &Job) {
             state.queue.push_front(full);
         }
     }
-    shared.hand_out(Loaded { path: job.path.clone(), detail, result });
+    // (asked again after a failure: it may have been deleted while it was read)
+    let readable = result.is_ok() || Stamp::of(&job.path).is_some_and(|Stamp(length, _)| length > 0);
+    shared.hand_out(Loaded { path: job.path.clone(), detail, result, readable });
 }
 
 impl Shared {
@@ -289,7 +300,8 @@ mod tests {
                 let held = fake.held.lock().unwrap();
                 drop(fake.released.wait_while(held, |held| *held).unwrap());
                 let rgba = vec![0; if fit.is_some() { 400 } else { 4000 }];
-                Ok(Picture { size: (100, 10), detail, frames: vec![Frame { width: 10, height: 10, rgba, delay: Duration::ZERO }] })
+                let (width, height) = fit.unwrap_or((100, 100));
+                Ok(Picture { size: (100, 100), detail, frames: vec![Frame { width, height, rgba, delay: Duration::ZERO }] })
             });
             let dir = tempfile::tempdir().unwrap();
             for name in ["a", "b", "c", "d", "e"] {
@@ -333,7 +345,7 @@ mod tests {
         let fake = Arc::new(Fake::default());
         let (mut loader, dir) = fake.loader();
         let file = |name: &str| dir.path().join(name);
-        loader.show(&file("b"), FIT, [Some(file("c")), Some(file("a"))]);
+        loader.show(Some((&file("b"), FIT)), [Some(file("c")), Some(file("a"))], FIT);
         assert_eq!(until_full(&mut loader), [("b".into(), Detail::Preview), ("b".into(), Detail::Full)]);
         quiet(&loader);
         let mut calls = fake.calls();
@@ -342,7 +354,7 @@ mod tests {
         assert_eq!(calls, wanted.map(|(name, detail)| (name.to_owned(), detail)));
         assert!(loader.poll().is_empty());
         assert!(loader.cached(&file("c"), FIT).is_some());
-        assert!(loader.cached(&file("c"), (11, 11)).is_none());
+        assert!(loader.cached(&file("c"), (20, 20)).is_none());
     }
 
     #[test]
@@ -351,10 +363,10 @@ mod tests {
         let (mut loader, dir) = fake.loader();
         let file = |name: &str| dir.path().join(name);
         fake.hold(true);
-        loader.show(&file("a"), FIT, [Some(file("d")), None]);
+        loader.show(Some((&file("a"), FIT)), [Some(file("d")), None], FIT);
         wait_until("start", || !fake.calls().is_empty());
         for name in ["b", "c"] {
-            loader.show(&file(name), FIT, [Some(file("e")), None]);
+            loader.show(Some((&file(name), FIT)), [Some(file("e")), None], FIT);
         }
         fake.hold(false);
         let results = until_full(&mut loader);
@@ -369,13 +381,13 @@ mod tests {
         let fake = Arc::new(Fake::default());
         let (mut loader, dir) = fake.loader();
         let file = |name: &str| dir.path().join(name);
-        loader.show(&file("a"), FIT, [None, None]);
+        loader.show(Some((&file("a"), FIT)), [None, None], FIT);
         until_full(&mut loader);
         fake.hold(true);
         // two neighbours are in hand and stuck
-        loader.show(&file("a"), FIT, [Some(file("b")), Some(file("c"))]);
+        loader.show(Some((&file("a"), FIT)), [Some(file("b")), Some(file("c"))], FIT);
         wait_until("neighbours", || fake.calls().len() == 4);
-        loader.show(&file("d"), FIT, [None, None]);
+        loader.show(Some((&file("d"), FIT)), [None, None], FIT);
         wait_until("the new file", || fake.calls().contains(&("d".into(), Detail::Preview)));
         fake.hold(false);
     }
@@ -386,7 +398,7 @@ mod tests {
         let (mut loader, dir) = fake.loader();
         for name in ["a", "b", "c", "d", "e"] {
             let path = dir.path().join(name);
-            loader.show(&path, FIT, [None, None]);
+            loader.show(Some((&path, FIT)), [None, None], FIT);
             until_full(&mut loader);
             assert!(loader.cached(&path, FIT).is_some());
             let bytes: usize = loader.shared.state().kept.iter().map(|kept| kept.picture.bytes()).sum();
@@ -405,10 +417,10 @@ mod tests {
             if written {
                 std::fs::write(&a, "longer than before").unwrap();
             }
-            loader.show(&a, FIT, [None, None]);
+            loader.show(Some((&a, FIT)), [None, None], FIT);
             until_full(&mut loader);
             assert_eq!(previews(), wanted);
-            loader.show(&b, FIT, [None, None]);
+            loader.show(Some((&b, FIT)), [None, None], FIT);
             until_full(&mut loader);
         }
     }
@@ -418,9 +430,9 @@ mod tests {
         let fake = Arc::new(Fake::default());
         let (mut loader, dir) = fake.loader();
         let path = dir.path().join("a");
-        loader.show(&path, FIT, [None, None]);
+        loader.show(Some((&path, FIT)), [None, None], FIT);
         until_full(&mut loader);
-        loader.show(&path, (20, 20), [None, None]);
+        loader.show(Some((&path, (20, 20))), [None, None], (20, 20));
         let mut results = Vec::new();
         wait_until("preview", || {
             results.extend(loader.poll());
