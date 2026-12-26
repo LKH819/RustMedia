@@ -34,7 +34,7 @@ A file can also be dropped on the window.
 | Key | Image | Video |
 |---|---|---|
 | Left, Right | previous, next file | previous, next file |
-| Shift + Left, Right | | 5 seconds back, forward |
+| Shift + Left, Right | | jump back, forward |
 | Up, Down | zoom | volume |
 | Space | | play or pause |
 | 0, 1 | fit the window, actual size | |
@@ -54,9 +54,11 @@ With the mouse, the same for images and videos. The gear in the title bar change
 | Click | play or pause | nothing |
 | Double-click | fullscreen | fit / actual size, play or pause, next file, mute, close, nothing |
 | Middle-click | fit / actual size | the same as a double-click |
-| Scroll | previous, next file | zoom, volume, jump 5 seconds, nothing |
+| Scroll | previous, next file | zoom, volume, jump back / forward, nothing |
 | Ctrl + scroll | zoom | the same as scrolling |
-| Side buttons | previous, next file | jump 5 seconds, nothing |
+| Side buttons | previous, next file | jump back / forward, nothing |
+
+A jump in a video is 5 seconds at first, and can be 3 to 60. The two buttons beside play, the keys and the mouse all use it.
 
 On the volume, the percentage beside the speaker, scrolling always changes the volume.
 

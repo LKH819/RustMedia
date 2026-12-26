@@ -543,6 +543,7 @@ impl App {
             position: session.position(),
             image: if let Shown::Image(image) = session.shown() { Some((image.size(), image.view.scale())) } else { None },
             video: video.as_ref(),
+            jump: self.settings.get().jump.seconds(),
             // (while the next file opens, the name is that file's already)
             error: if let (Shown::Error(reason), None) = (session.shown(), session.opening_since()) { Some(reason) } else { None },
             settings: self.settings_open.then(|| (self.settings.get(), self.settings.error())),
@@ -570,6 +571,10 @@ impl App {
     }
 
     fn act(&mut self, event_loop: &ActiveEventLoop, action: Action) {
+        let action = match action {
+            Action::Jump(way) => Action::SeekBy(f64::from(way) * f64::from(self.settings.get().jump.seconds())),
+            action => action,
+        };
         let (Some(window), Some(session)) = (&self.window, &mut self.session) else { return };
         if session.act(action, Instant::now()) {
             window.request_redraw();
@@ -877,7 +882,7 @@ impl ApplicationHandler<Wake> for App {
                 };
                 let Some(action) = action_for_key(&key, self.modifiers, session.kind()) else { return };
                 let browses = matches!(action, Action::Next | Action::Previous);
-                let steady = matches!(action, Action::Zoom { .. } | Action::VolumeBy(_) | Action::SeekBy(_));
+                let steady = matches!(action, Action::Zoom { .. } | Action::VolumeBy(_) | Action::Jump(_));
                 // A held key browses as fast as files open, so each of them is seen. Keys that switch something count once.
                 if event.repeat && !(steady || browses && session.opening_since().is_none()) {
                     return;

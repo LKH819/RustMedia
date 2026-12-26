@@ -19,6 +19,8 @@ pub enum Action {
     /// Clockwise quarter turns.
     Rotate(i32),
     TogglePlay,
+    /// 1 is forward and -1 back, by as many seconds as the settings say. The window makes a [`Action::SeekBy`] of it.
+    Jump(i32),
     /// Seconds, backwards when negative.
     SeekBy(f64),
     /// Not `exact` is quicker, for while the timeline is dragged.
@@ -45,8 +47,6 @@ pub enum Action {
     ChooseDefaultApps,
 }
 
-/// One press of Shift + Left or Right, or one jump with the mouse, in seconds.
-pub const SEEK_STEP: f64 = 5.0;
 /// One press of Up or Down, or one notch of the wheel, of 100.
 pub const VOLUME_STEP: f64 = 5.0;
 
@@ -71,8 +71,8 @@ pub fn action_for_key(key: &Key, modifiers: ModifiersState, kind: MediaKind) -> 
         return None;
     }
     match key {
-        Key::Named(NamedKey::ArrowLeft) if shift => video.then_some(Action::SeekBy(-SEEK_STEP)),
-        Key::Named(NamedKey::ArrowRight) if shift => video.then_some(Action::SeekBy(SEEK_STEP)),
+        Key::Named(NamedKey::ArrowLeft) if shift => video.then_some(Action::Jump(-1)),
+        Key::Named(NamedKey::ArrowRight) if shift => video.then_some(Action::Jump(1)),
         Key::Named(NamedKey::ArrowLeft) => Some(Action::Previous),
         Key::Named(NamedKey::ArrowRight) => Some(Action::Next),
         Key::Named(NamedKey::ArrowUp) if video => Some(Action::VolumeBy(VOLUME_STEP)),
@@ -121,8 +121,8 @@ mod tests {
         check(named(NamedKey::Space), NONE, None, Some(TogglePlay));
         check(named(NamedKey::ArrowLeft), NONE, Some(Previous), Some(Previous));
         check(named(NamedKey::ArrowRight), NONE, Some(Next), Some(Next));
-        check(named(NamedKey::ArrowLeft), SHIFT, None, Some(SeekBy(-5.0)));
-        check(named(NamedKey::ArrowRight), SHIFT, None, Some(SeekBy(5.0)));
+        check(named(NamedKey::ArrowLeft), SHIFT, None, Some(Jump(-1)));
+        check(named(NamedKey::ArrowRight), SHIFT, None, Some(Jump(1)));
         check(named(NamedKey::ArrowUp), NONE, zoom(1.0), Some(VolumeBy(5.0)));
         check(named(NamedKey::ArrowDown), NONE, zoom(-1.0), Some(VolumeBy(-5.0)));
         check(typed("f"), NONE, Some(ToggleFullscreen), Some(ToggleFullscreen));

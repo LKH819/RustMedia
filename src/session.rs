@@ -350,7 +350,7 @@ impl Session {
             }
             Action::Zoom { .. } | Action::Fit | Action::ActualSize | Action::ToggleFit { .. } | Action::Rotate(_) => self.change_view(action, now),
             Action::ToggleFullscreen | Action::Back | Action::Minimize | Action::ToggleMaximize | Action::Close => return false,
-            Action::ToggleSettings | Action::ChangeSettings(_) | Action::ChooseDefaultApps => return false,
+            Action::ToggleSettings | Action::ChangeSettings(_) | Action::ChooseDefaultApps | Action::Jump(_) => return false,
             // (each is named, so that a new one cannot end up here unnoticed)
             Action::TogglePlay | Action::SeekBy(_) | Action::SeekTo { .. } | Action::VolumeBy(_) => self.control_player(action, now),
             Action::ToggleMute | Action::Slower | Action::Faster | Action::NextAudio | Action::NextSubtitle => self.control_player(action, now),

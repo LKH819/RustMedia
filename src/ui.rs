@@ -16,7 +16,7 @@ const ROW_SPACE: f32 = 4.0;
 /// How wide everything beside the timeline is, from the volume to fullscreen. Its texts and font never change.
 const OTHERS_WIDTH: f32 = 232.0;
 /// A window narrower than this has the timeline in a row of its own: beside the others there would be too little of it left.
-const ONE_ROW_FROM: f32 = 540.0;
+const ONE_ROW_FROM: f32 = 616.0;
 /// The title bar and controls stay this long after the mouse stopped.
 const STAY: Duration = Duration::from_millis(1500);
 /// Then they fade for this long.
@@ -36,6 +36,8 @@ pub struct UiModel<'a> {
     /// An image's size, and how many screen pixels one of its pixels takes.
     pub image: Option<((u32, u32), f32)>,
     pub video: Option<&'a PlayerState>,
+    /// How many seconds the buttons beside play and pause go back and forward.
+    pub jump: u8,
     pub error: Option<&'a str>,
     /// The settings, while their panel is open, and why the last change could not be saved.
     pub settings: Option<(Settings, Option<&'a str>)>,
@@ -290,7 +292,12 @@ fn controls(ctx: &Context, screen: Rect, model: &UiModel, video: &PlayerState, a
             inside.split_top_bottom_at_y(inside.top() + ROW)
         };
         let builder = |rect| egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center));
-        ui.scope_builder(builder(first), |ui| timeline(ui, video, actions));
+        ui.scope_builder(builder(first), |ui| {
+            jump(ui, model.jump, -1, actions);
+            play(ui, video, actions);
+            jump(ui, model.jump, 1, actions);
+            timeline(ui, video, actions);
+        });
         ui.scope_builder(builder(others), |ui| {
             volume(ui, video, actions);
             ui.add_space(8.0);
@@ -305,7 +312,28 @@ fn controls(ctx: &Context, screen: Rect, model: &UiModel, video: &PlayerState, a
     });
 }
 
-fn timeline(ui: &mut Ui, video: &PlayerState, actions: &mut Vec<Action>) {
+/// The button that goes back or forward: a round arrow that way, with the seconds in it.
+fn jump(ui: &mut Ui, seconds: u8, way: i32, actions: &mut Vec<Action>) {
+    let name = format!("{} {seconds} seconds", if way > 0 { "Forward" } else { "Back" });
+    let paint = |ui: &Ui, r: Rect, stroke: Stroke| {
+        let (middle, radius, way) = (r.center() + vec2(0.0, 1.5), 9.0, way as f32);
+        // (from the side round the bottom to the top, where its head is. Back is the mirror image)
+        let line = (0..=24).map(|step| {
+            let (sin, cos) = ((0.2 + 0.8 * step as f32 / 24.0) * std::f32::consts::TAU).sin_cos();
+            middle + radius * vec2(way * sin, -cos)
+        });
+        ui.painter().add(egui::Shape::line(line.collect(), stroke));
+        let top = middle - vec2(0.0, radius);
+        let head = vec![top - vec2(0.0, 4.0), top + vec2(way * 6.0, 0.0), top + vec2(0.0, 4.0)];
+        ui.painter().add(egui::Shape::convex_polygon(head, stroke.color, Stroke::NONE));
+        ui.painter().text(middle, Align2::CENTER_CENTER, seconds, FontId::proportional(9.5), stroke.color);
+    };
+    if icon(ui, &name, vec2(34.0, 34.0), paint) {
+        actions.push(Action::Jump(way));
+    }
+}
+
+fn play(ui: &mut Ui, video: &PlayerState, actions: &mut Vec<Action>) {
     let (name, playing) = if video.playing { ("Pause", true) } else { ("Play", false) };
     let paint = |ui: &Ui, r: Rect, stroke: Stroke| {
         if playing {
@@ -320,6 +348,9 @@ fn timeline(ui: &mut Ui, video: &PlayerState, actions: &mut Vec<Action>) {
     if icon(ui, name, vec2(34.0, 34.0), paint) {
         actions.push(Action::TogglePlay);
     }
+}
+
+fn timeline(ui: &mut Ui, video: &PlayerState, actions: &mut Vec<Action>) {
     let times = format!("{} / {}", format_time(video.position), format_time(video.duration));
     let times = ui.painter().layout_no_wrap(times, FontId::proportional(13.0), TEXT);
     let width = (ui.available_width() - times.size().x - 20.0).max(40.0);
@@ -506,7 +537,7 @@ mod tests {
 
     fn model<'a>(video: Option<&'a PlayerState>) -> UiModel<'a> {
         let image = video.is_none().then_some(((6000, 4000), 0.38));
-        UiModel { name: "a file", position: Some((12, 340)), image, video, error: None, settings: None, installed: false, fullscreen: false, opacity: 1.0 }
+        UiModel { name: "a file", position: Some((12, 340)), image, video, jump: 60, error: None, settings: None, installed: false, fullscreen: false, opacity: 1.0 }
     }
 
     /// Draws twice, as egui needs to know its layout, and returns the names a screen reader gets, with the actions.
@@ -556,11 +587,13 @@ mod tests {
         let video = PlayerState { duration: 100.0, ..PlayerState::default() };
         let ctx = Context::default();
         let (names, _) = run(&ctx, &model(Some(&video)), Vec::new());
-        for name in ["Play", "Timeline", "Mute", "Volume", "Slower", "Faster", "Fullscreen"] {
+        for name in ["Back 60 seconds", "Play", "Forward 60 seconds", "Timeline", "Mute", "Volume", "Slower", "Faster", "Fullscreen"] {
             assert!(names.iter().any(|(other, _)| other == name), "no {name}: {names:?}");
         }
         for (name, action) in [
+            ("Back 60 seconds", Action::Jump(-1)),
             ("Play", Action::TogglePlay),
+            ("Forward 60 seconds", Action::Jump(1)),
             ("Mute", Action::ToggleMute),
             ("Faster", Action::Faster),
             ("Fullscreen", Action::ToggleFullscreen),
@@ -601,7 +634,7 @@ mod tests {
         // (the widest texts there are)
         let video = PlayerState { duration: 36_000.0, position: 35_999.0, speed: 0.25, ..PlayerState::default() };
         const OTHERS: [&str; 4] = ["Volume", "Slower", "Faster", "Fullscreen"];
-        for (width, one_row) in [(480.0, false), (539.0, false), (540.0, true), (800.0, true), (3840.0, true)] {
+        for (width, one_row) in [(480.0, false), (615.0, false), (616.0, true), (800.0, true), (3840.0, true)] {
             let (names, _) = run_in(vec2(width, 600.0), &Context::default(), &model(Some(&video)), Vec::new());
             let place = |name: &str| names.iter().find(|(other, _)| other == name).unwrap_or_else(|| panic!("no {name}: {names:?}")).1;
             let timeline = place("Timeline");
@@ -612,6 +645,8 @@ mod tests {
                 assert!(!one_row || gap < 60.0, "{width}: {gap} between {left} and {right}");
             }
             assert!(place("Fullscreen").right() <= width, "{width}: it is cut off");
+            let row = ["Back 60 seconds", "Play", "Forward 60 seconds", "Timeline"].map(place);
+            assert!(row.windows(2).all(|two| two[0].right() <= two[1].left()), "{width}: {row:?}");
             assert!(place("Volume").contains_rect(place("Mute")), "the wheel works on the speaker too");
             if one_row {
                 assert_eq!(place("Mute").center().y, timeline.center().y);
@@ -633,14 +668,14 @@ mod tests {
         let open = |settings| UiModel { settings: Some((settings, None)), ..model(None) };
         let now = Settings { double_click: Press::Mute, ..Settings::default() };
         let (names, _) = run(&ctx, &open(now), Vec::new());
-        for name in ["Click", "Double-click", "Middle-click", "Scroll", "Ctrl + scroll", "Side buttons", "Mute", "Startup size", "Fit the file"] {
+        for name in ["Click", "Double-click", "Middle-click", "Scroll", "Ctrl + scroll", "Side buttons", "Mute", "Jump", "5 seconds", "Startup size", "Fit the file"] {
             assert!(names.iter().any(|(other, _)| other == name), "no {name}: {names:?}");
         }
         // Its list opens, and a choice in it is the new setting.
         run(&ctx, &open(now), click(&names, "Zoom"));
         let (names, _) = run(&ctx, &open(now), Vec::new());
         let changed = Settings { ctrl_scroll: Turn::Jump, ..now };
-        assert_eq!(run(&ctx, &open(now), click(&names, "Jump 5 seconds")).1, [Action::ChangeSettings(changed)]);
+        assert_eq!(run(&ctx, &open(now), click(&names, "Jump back / forward")).1, [Action::ChangeSettings(changed)]);
         let (names, _) = run(&ctx, &open(now), Vec::new());
         assert_eq!(run(&ctx, &open(now), click(&names, "Reset to defaults")).1, [Action::ChangeSettings(Settings::default())]);
         assert_eq!(run(&ctx, &open(now), click(&names, "Close settings")).1, [Action::ToggleSettings]);

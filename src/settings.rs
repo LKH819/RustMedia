@@ -7,7 +7,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use crate::actions::{Action, SEEK_STEP, VOLUME_STEP};
+use crate::actions::{Action, VOLUME_STEP};
 
 /// Something that a setting can be set to.
 pub trait Choice: Copy + PartialEq + 'static {
@@ -97,7 +97,7 @@ impl Choice for Turn {
             Turn::Files => "Previous / next file",
             Turn::Zoom => "Zoom",
             Turn::Volume => "Volume",
-            Turn::Jump => "Jump 5 seconds",
+            Turn::Jump => "Jump back / forward",
             Turn::Nothing => "Nothing",
         }
     }
@@ -143,9 +143,29 @@ impl Turn {
         match self {
             _ if way == 0 => None,
             Turn::Files => Some(if way > 0 { Action::Next } else { Action::Previous }),
-            Turn::Jump => Some(Action::SeekBy(f64::from(way) * SEEK_STEP)),
+            Turn::Jump => Some(Action::Jump(way)),
             Turn::Zoom | Turn::Volume | Turn::Nothing => None,
         }
+    }
+}
+
+/// How far a jump in a video goes: the seconds, and how the file and the panel write them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Jump(u8, &'static str, &'static str);
+
+impl Jump {
+    pub fn seconds(self) -> u8 {
+        self.0
+    }
+}
+
+impl Choice for Jump {
+    fn key(self) -> &'static str {
+        self.1
+    }
+
+    fn label(self) -> &'static str {
+        self.2
     }
 }
 
@@ -238,6 +258,7 @@ pub struct Settings {
     pub scroll: Turn,
     pub ctrl_scroll: Turn,
     pub side_buttons: Turn,
+    pub jump: Jump,
     pub startup: Startup,
 }
 
@@ -250,6 +271,7 @@ impl Default for Settings {
             scroll: Turn::Files,
             ctrl_scroll: Turn::Zoom,
             side_buttons: Turn::Files,
+            jump: FIVE_SECONDS,
             startup: Startup::File,
         }
     }
@@ -266,6 +288,15 @@ const CLICK: &[Press] = &[Press::Play, Press::Nothing];
 const PRESS: &[Press] = &[Press::Fullscreen, Press::Fit, Press::Play, Press::NextFile, Press::Mute, Press::Close, Press::Nothing];
 const WHEEL: &[Turn] = &[Turn::Files, Turn::Zoom, Turn::Volume, Turn::Jump, Turn::Nothing];
 const SIDE: &[Turn] = &[Turn::Files, Turn::Jump, Turn::Nothing];
+const FIVE_SECONDS: Jump = Jump(5, "5", "5 seconds");
+const JUMP: &[Jump] = &[
+    Jump(3, "3", "3 seconds"),
+    FIVE_SECONDS,
+    Jump(10, "10", "10 seconds"),
+    Jump(15, "15", "15 seconds"),
+    Jump(30, "30", "30 seconds"),
+    Jump(60, "60", "60 seconds"),
+];
 const STARTUP: &[Startup] = &[Startup::File, Startup::Last, Startup::Maximized, Startup::Fullscreen];
 
 /// The file's lines, as names with what they are set to.
@@ -285,6 +316,7 @@ impl Settings {
         visitor.setting("scroll", "Scroll", WHEEL, &mut self.scroll);
         visitor.setting("ctrl_scroll", "Ctrl + scroll", WHEEL, &mut self.ctrl_scroll);
         visitor.setting("side_buttons", "Side buttons", SIDE, &mut self.side_buttons);
+        visitor.setting("jump_seconds", "Jump", JUMP, &mut self.jump);
         visitor.setting("startup_size", "Startup size", STARTUP, &mut self.startup);
     }
 
@@ -497,6 +529,7 @@ mod tests {
         scroll: Turn::Volume,
         ctrl_scroll: Turn::Jump,
         side_buttons: Turn::Jump,
+        jump: JUMP[4],
         startup: Startup::Last,
     };
     const LAST: LastWindow = LastWindow { size: (960, 600), maximized: true };
@@ -509,7 +542,7 @@ mod tests {
 
     #[test]
     fn what_is_not_understood_has_its_default() {
-        for text in ["", "\0\u{1}garbage = = \"", "scroll = \"explode\"", "click = \"close\"", "side_buttons = \"zoom\"", "scroll"] {
+        for text in ["", "\0\u{1}garbage = = \"", "scroll = \"explode\"", "click = \"close\"", "side_buttons = \"zoom\"", "jump_seconds = \"7\"", "scroll"] {
             assert_eq!(Settings::parse(text), Settings::default(), "{text:?}");
         }
         let mine = "\u{FEFF}# mine\r\n  scroll='zoom' # I like it\r\nnew_thing = 3\r\ndouble_click = \"nonsense\"\r\n";
@@ -653,10 +686,10 @@ mod tests {
         let wheel = |turn: Turn, steps| turn.wheel(steps, Some(at), &mut Notches::default());
         assert_eq!(wheel(Turn::Zoom, 0.5), Some(Action::Zoom { steps: 0.5, at: Some(at) }));
         assert_eq!(wheel(Turn::Volume, -2.0), Some(Action::VolumeBy(-10.0)));
-        assert_eq!(wheel(Turn::Jump, 1.0), Some(Action::SeekBy(5.0)));
+        assert_eq!(wheel(Turn::Jump, 1.0), Some(Action::Jump(1)));
         assert_eq!(wheel(Turn::Nothing, 1.0), None);
         assert_eq!([Turn::Files.button(-1), Turn::Files.button(1)], [Some(Action::Previous), Some(Action::Next)]);
-        assert_eq!([Turn::Jump.button(-1), Turn::Nothing.button(1)], [Some(Action::SeekBy(-5.0)), None]);
+        assert_eq!([Turn::Jump.button(-1), Turn::Nothing.button(1)], [Some(Action::Jump(-1)), None]);
         assert_eq!(Press::Fit.action(at), Some(Action::ToggleFit { at }));
         assert_eq!([Press::Close.action(at), Press::Nothing.action(at)], [Some(Action::Close), None]);
     }
