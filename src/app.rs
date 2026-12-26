@@ -13,7 +13,7 @@ use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::raw_window_handle::HasWindowHandle;
 use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Window, WindowId};
 
-use crate::actions::{Action, action_for_key};
+use crate::actions::{Action, VOLUME_STEP, action_for_key};
 use crate::gpu::{self, Gpu, GpuError, Prepared, TextureId, Vertex};
 use crate::image::Picture;
 use crate::media::MediaKind;
@@ -778,6 +778,14 @@ impl App {
             overlay.wheel(steps);
             window.request_redraw();
             return;
+        }
+        let on_volume = |overlay: &Overlay| self.opacity > 0.0 && at.is_some_and(|(x, y)| overlay.is_volume_at(x, y));
+        if self.overlay.as_ref().is_some_and(on_volume) {
+            // (who turns it up wants to hear something)
+            if steps > 0.0 && session.player_state().is_some_and(|state| state.muted) {
+                self.act(event_loop, Action::ToggleMute);
+            }
+            return self.by_mouse(event_loop, Action::VolumeBy(f64::from(steps) * VOLUME_STEP));
         }
         let settings = self.settings.get();
         let turn = if self.modifiers.control_key() { settings.ctrl_scroll } else { settings.scroll };

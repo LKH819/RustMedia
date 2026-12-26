@@ -75,6 +75,11 @@ impl Overlay {
         self.ctx.layer_id_at(self.point(x, y)).is_some_and(|layer| layer.order != egui::Order::Background)
     }
 
+    /// Whether the volume is at a place in the window, as last drawn. The wheel changes it there.
+    pub fn is_volume_at(&self, x: f32, y: f32) -> bool {
+        ui::volume_place(&self.ctx).is_some_and(|place| place.contains(self.point(x, y)))
+    }
+
     /// Whether a menu is open. It takes every click and the wheel then.
     pub fn menu_open(&self) -> bool {
         egui::Popup::is_any_open(&self.ctx)

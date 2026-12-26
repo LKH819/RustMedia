@@ -14,9 +14,9 @@ pub const TITLE_HEIGHT: f32 = 36.0;
 const ROW: f32 = 34.0;
 const ROW_SPACE: f32 = 4.0;
 /// How wide everything beside the timeline is, from the volume to fullscreen. Its texts and font never change.
-const OTHERS_WIDTH: f32 = 392.0;
+const OTHERS_WIDTH: f32 = 360.0;
 /// A window narrower than this has the timeline in a row of its own: beside the others there would be too little of it left.
-const ONE_ROW_FROM: f32 = 700.0;
+const ONE_ROW_FROM: f32 = 668.0;
 /// The title bar and controls stay this long after the mouse stopped.
 const STAY: Duration = Duration::from_millis(1500);
 /// Then they fade for this long.
@@ -93,6 +93,7 @@ pub fn format_time(seconds: f64) -> String {
 /// Draws everything, and returns what was asked for with the mouse.
 pub fn draw(ctx: &Context, model: &UiModel) -> Vec<Action> {
     let mut actions = Vec::new();
+    ctx.data_mut(|data| data.remove::<Rect>(Id::unique("volume")));
     let screen = ctx.content_rect();
     if let Some(error) = model.error {
         message(ctx, screen, model.name, error);
@@ -329,6 +330,11 @@ fn timeline(ui: &mut Ui, video: &PlayerState, actions: &mut Vec<Action>) {
     ui.painter().galley(at, times, TEXT);
 }
 
+/// Where the speaker and the percentage beside it were last drawn, if they were. The wheel changes the volume there.
+pub fn volume_place(ctx: &Context) -> Option<Rect> {
+    ctx.data(|data| data.get_temp(Id::unique("volume")))
+}
+
 fn volume(ui: &mut Ui, video: &PlayerState, actions: &mut Vec<Action>) {
     let silent = video.muted || video.volume <= 0.0;
     let speaker = |ui: &Ui, r: Rect, stroke: Stroke| {
@@ -347,14 +353,18 @@ fn volume(ui: &mut Ui, video: &PlayerState, actions: &mut Vec<Action>) {
     if icon(ui, if video.muted { "Unmute" } else { "Mute" }, vec2(34.0, 34.0), speaker) {
         actions.push(Action::ToggleMute);
     }
-    let (_, wanted) = slider(ui, "Volume", 72.0, if video.muted { 0.0 } else { (video.volume / 100.0) as f32 });
-    if let Some(wanted) = wanted {
-        // (who moves it wants to hear something)
-        if video.muted {
-            actions.push(Action::ToggleMute);
-        }
-        actions.push(Action::SetVolume(f64::from(wanted) * 100.0));
+    let (rect, _) = ui.allocate_exact_size(vec2(40.0, ROW), Sense::hover());
+    // (the speaker is part of it, and so is the bar's edge: a little beside it the wheel would open another file)
+    let place = Rect::from_min_max(pos2(rect.left() - 38.0, rect.top()), rect.max).expand2(vec2(0.0, ROW_SPACE));
+    ui.data_mut(|data| data.insert_temp(Id::unique("volume"), place));
+    let response = ui.interact(place, Id::unique("volume"), Sense::hover());
+    response.widget_info(|| WidgetInfo::slider(true, video.volume, "Volume"));
+    if response.contains_pointer() {
+        ui.painter().rect_filled(rect, 0.0, Color32::from_white_alpha(30));
     }
+    // (while the sound is off, this is how loud it will be)
+    let color = if video.muted { DIM.gamma_multiply(0.6) } else { TEXT };
+    ui.painter().text(rect.center(), Align2::CENTER_CENTER, format!("{:.0}%", video.volume), FontId::proportional(13.0), color);
 }
 
 fn speed(ui: &mut Ui, video: &PlayerState, actions: &mut Vec<Action>) {
@@ -564,8 +574,8 @@ mod tests {
         let track = Track { id: 7, title: "English".into(), selected: true };
         // (the widest texts there are)
         let video = PlayerState { duration: 36_000.0, position: 35_999.0, speed: 0.25, audio: vec![track.clone()], subtitles: vec![track], ..PlayerState::default() };
-        const OTHERS: [&str; 7] = ["Mute", "Volume", "Slower", "Faster", "Audio", "Subtitles", "Fullscreen"];
-        for (width, one_row) in [(480.0, false), (699.0, false), (700.0, true), (800.0, true), (3840.0, true)] {
+        const OTHERS: [&str; 6] = ["Volume", "Slower", "Faster", "Audio", "Subtitles", "Fullscreen"];
+        for (width, one_row) in [(480.0, false), (667.0, false), (668.0, true), (800.0, true), (3840.0, true)] {
             let (names, _) = run_in(vec2(width, 600.0), &Context::default(), &model(Some(&video)), Vec::new());
             let place = |name: &str| names.iter().find(|(other, _)| other == name).unwrap_or_else(|| panic!("no {name}: {names:?}")).1;
             let timeline = place("Timeline");
@@ -576,6 +586,7 @@ mod tests {
                 assert!(!one_row || gap < 60.0, "{width}: {gap} between {left} and {right}");
             }
             assert!(place("Fullscreen").right() <= width, "{width}: it is cut off");
+            assert!(place("Volume").contains_rect(place("Mute")), "the wheel works on the speaker too");
             if one_row {
                 assert_eq!(place("Mute").center().y, timeline.center().y);
                 assert!(place("Mute").left() > timeline.right());

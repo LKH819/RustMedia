@@ -58,6 +58,8 @@ With the mouse, the same for images and videos. The gear in the title bar change
 | Ctrl + scroll | zoom | the same as scrolling |
 | Side buttons | previous, next file | jump 5 seconds, nothing |
 
+On the volume, the percentage beside the speaker, scrolling always changes the volume.
+
 A zoomed picture or video is moved by dragging it.
 
 The settings also have the startup size: as large as the file (at first), the same as last time, maximized, or fullscreen. The

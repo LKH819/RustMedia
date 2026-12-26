@@ -41,6 +41,11 @@ fn a_menu_opens_and_escape_closes_it() {
     // (the title bar moves the window, so only its buttons count)
     assert_eq!([at(400.0, 590.0), at(30.0, 564.0), at(780.0, 18.0), at(400.0, 550.0), at(400.0, 18.0)], [true, true, true, false, false]);
 
+    // The wheel changes the volume on the speaker and the percentage, down to the window's edge.
+    let volume: Vec<i32> = (0..800).filter(|x| overlay.is_volume_at(*x as f32, 599.0)).collect();
+    assert_eq!((volume.len(), volume[78] - volume[0]), (79, 78), "{volume:?}");
+    assert!(volume[0] > 400 && !overlay.is_volume_at(volume[0] as f32, 550.0));
+
     // The subtitle button is somewhere on the right.
     let opened = (600..750).step_by(10).any(|x| {
         overlay.pointer_moved(x as f32, 580.0);
@@ -58,6 +63,8 @@ fn a_menu_opens_and_escape_closes_it() {
     draw(&mut overlay, &mut gpu, &shown);
     assert!(!overlay.menu_open());
 
+    draw(&mut overlay, &mut gpu, &model("photo.jpg", None, 1.0));
+    assert!(!(0..800).any(|x| overlay.is_volume_at(x as f32, 580.0)), "a photo has no volume");
     draw(&mut overlay, &mut gpu, &model("film.mkv", Some(&video), 0.0));
     assert!(!overlay.menu_open());
     assert!(pixel(&gpu.read_back().unwrap(), SIZE.0, 400, 18)[0] > 250, "nothing is left of it");

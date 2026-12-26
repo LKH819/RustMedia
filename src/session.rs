@@ -352,7 +352,7 @@ impl Session {
             Action::ToggleFullscreen | Action::Back | Action::Minimize | Action::ToggleMaximize | Action::Close => return false,
             Action::ToggleSettings | Action::ChangeSettings(_) | Action::ChooseDefaultApps => return false,
             // (each is named, so that a new one cannot end up here unnoticed)
-            Action::TogglePlay | Action::SeekBy(_) | Action::SeekTo { .. } | Action::VolumeBy(_) | Action::SetVolume(_) => self.control_player(action, now),
+            Action::TogglePlay | Action::SeekBy(_) | Action::SeekTo { .. } | Action::VolumeBy(_) => self.control_player(action, now),
             Action::ToggleMute | Action::Slower | Action::Faster | Action::NextAudio | Action::NextSubtitle => self.control_player(action, now),
             Action::SelectAudio(_) | Action::SelectSubtitle(_) => self.control_player(action, now),
         }
@@ -428,10 +428,8 @@ impl Session {
                 self.last_seek = Some(now);
                 Command::SeekTo { seconds, exact }
             }
-            Action::VolumeBy(_) | Action::SetVolume(_) => {
-                let volume = if let Action::SetVolume(volume) = action { volume } else { self.volume };
-                let by = if let Action::VolumeBy(by) = action { by } else { 0.0 };
-                self.volume = (volume + by).clamp(0.0, 100.0);
+            Action::VolumeBy(by) => {
+                self.volume = (self.volume + by).clamp(0.0, 100.0);
                 self.sound_changed = true;
                 Command::SetVolume(self.volume)
             }
@@ -737,8 +735,7 @@ mod tests {
         };
         assert_eq!(speeds(Action::Faster, 6), [1.25, 1.5, 2.0, 3.0, 4.0, 4.0]);
         assert_eq!(speeds(Action::Slower, 9), [3.0, 2.0, 1.5, 1.25, 1.0, 0.75, 0.5, 0.25, 0.25]);
-        for (from, by, to) in [(98.0, 5.0, 100.0), (3.0, -5.0, 0.0), (50.0, 5.0, 55.0)] {
-            act(&mut session, Action::SetVolume(from));
+        for (by, to) in [(58.0, 98.0), (5.0, 100.0), (-97.0, 3.0), (-5.0, 0.0), (55.0, 55.0)] {
             act(&mut session, Action::VolumeBy(by));
             assert_eq!(session.player_state().unwrap().volume, to);
         }
@@ -748,7 +745,7 @@ mod tests {
             (state.speed, state.volume, state.muted) == (0.25, 55.0, true)
         });
         assert_eq!(session.changed_sound(), Some(Sound { volume: 55, muted: true }));
-        act(&mut session, Action::SetVolume(33.4));
+        act(&mut session, Action::VolumeBy(-21.6));
         assert_eq!(session.changed_sound(), Some(Sound { volume: 33, muted: true }));
     }
 

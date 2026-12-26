@@ -23,9 +23,8 @@ pub enum Action {
     SeekBy(f64),
     /// Not `exact` is quicker, for while the timeline is dragged.
     SeekTo { seconds: f64, exact: bool },
+    /// Of 100, quieter when negative.
     VolumeBy(f64),
-    /// 0 to 100.
-    SetVolume(f64),
     ToggleMute,
     Slower,
     Faster,
