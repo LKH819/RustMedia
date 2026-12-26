@@ -10,6 +10,7 @@ use common::{HiddenWindow, pixel};
 use rustmedia::actions::Action;
 use rustmedia::gpu::Gpu;
 use rustmedia::overlay::Overlay;
+use rustmedia::settings::Settings;
 use rustmedia::ui::UiModel;
 use rustmedia::video::{PlayerState, Track};
 
@@ -46,11 +47,13 @@ fn a_menu_opens_and_escape_closes_it() {
     assert_eq!((volume.len(), volume[78] - volume[0]), (79, 78), "{volume:?}");
     assert!(volume[0] > 400 && !overlay.is_volume_at(volume[0] as f32, 550.0));
 
-    // The subtitle button is somewhere on the right.
-    let opened = (600..750).step_by(10).any(|x| {
-        overlay.pointer_moved(x as f32, 580.0);
+    // The list of subtitles is somewhere in the upper part of the settings.
+    let shown = UiModel { settings: Some((Settings::default(), None)), ..shown };
+    draw(&mut overlay, &mut gpu, &shown);
+    let opened = (80..200).step_by(10).any(|y| {
+        overlay.pointer_moved(700.0, y as f32);
         for pressed in [true, false] {
-            overlay.button(x as f32, 580.0, pressed);
+            overlay.button(700.0, y as f32, pressed);
             draw(&mut overlay, &mut gpu, &shown);
         }
         overlay.menu_open()

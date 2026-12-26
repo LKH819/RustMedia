@@ -14,9 +14,9 @@ pub const TITLE_HEIGHT: f32 = 36.0;
 const ROW: f32 = 34.0;
 const ROW_SPACE: f32 = 4.0;
 /// How wide everything beside the timeline is, from the volume to fullscreen. Its texts and font never change.
-const OTHERS_WIDTH: f32 = 360.0;
+const OTHERS_WIDTH: f32 = 232.0;
 /// A window narrower than this has the timeline in a row of its own: beside the others there would be too little of it left.
-const ONE_ROW_FROM: f32 = 668.0;
+const ONE_ROW_FROM: f32 = 540.0;
 /// The title bar and controls stay this long after the mouse stopped.
 const STAY: Duration = Duration::from_millis(1500);
 /// Then they fade for this long.
@@ -113,7 +113,7 @@ pub fn draw(ctx: &Context, model: &UiModel) -> Vec<Action> {
         }
     }
     if let Some((settings, error)) = model.settings {
-        settings_panel(ctx, screen, settings, error, model.installed, &mut actions);
+        settings_panel(ctx, screen, settings, error, model, &mut actions);
     }
     actions
 }
@@ -183,8 +183,8 @@ fn title_bar(ctx: &Context, screen: Rect, model: &UiModel, actions: &mut Vec<Act
     });
 }
 
-/// The panel with everything that can be set. It is above the controls, whose layer is below this one's.
-fn settings_panel(ctx: &Context, screen: Rect, settings: Settings, error: Option<&str>, installed: bool, actions: &mut Vec<Action>) {
+/// The panel with everything that can be set, and an open video's tracks. It is above the controls, whose layer is below this one's.
+fn settings_panel(ctx: &Context, screen: Rect, settings: Settings, error: Option<&str>, model: &UiModel, actions: &mut Vec<Action>) {
     struct Rows<'a>(&'a mut Ui);
     impl Visitor for Rows<'_> {
         fn setting<T: Choice>(&mut self, key: &str, name: &str, offered: &[T], value: &mut T) {
@@ -219,13 +219,22 @@ fn settings_panel(ctx: &Context, screen: Rect, settings: Settings, error: Option
             ui.add_space(6.0);
             egui::ScrollArea::vertical().max_height((height - 62.0).max(40.0)).show(ui, |ui| {
                 ui.set_width(width - 26.0);
-                egui::Grid::new("settings rows").num_columns(2).spacing(vec2(16.0, 8.0)).show(ui, |ui| wanted.visit(&mut Rows(ui)));
+                egui::Grid::new("settings rows").num_columns(2).spacing(vec2(16.0, 8.0)).show(ui, |ui| {
+                    if let Some(video) = model.video {
+                        let audio = |track: Option<i64>| track.map(Action::SelectAudio);
+                        tracks(ui, "Audio", &video.audio, false, audio, actions);
+                        tracks(ui, "Subtitles", &video.subtitles, true, |track| Some(Action::SelectSubtitle(track)), actions);
+                        // (these are this video's. What is below is kept, for every file)
+                        ui.end_row();
+                    }
+                    wanted.visit(&mut Rows(ui));
+                });
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     if ui.button(egui::RichText::new("Reset to defaults").size(14.0)).clicked() {
                         wanted = Settings::default();
                     }
-                    if installed {
+                    if model.installed {
                         default_apps(ui, actions);
                     }
                 });
@@ -286,10 +295,6 @@ fn controls(ctx: &Context, screen: Rect, model: &UiModel, video: &PlayerState, a
             volume(ui, video, actions);
             ui.add_space(8.0);
             speed(ui, video, actions);
-            ui.add_space(8.0);
-            let audio = |track: Option<i64>| track.map(Action::SelectAudio);
-            tracks(ui, "Audio", &video.audio, false, audio, actions);
-            tracks(ui, "Subtitles", &video.subtitles, true, |track| Some(Action::SelectSubtitle(track)), actions);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let name = if model.fullscreen { "Leave fullscreen" } else { "Fullscreen" };
                 if icon(ui, name, vec2(34.0, 34.0), arrows(!model.fullscreen)) {
@@ -385,22 +390,26 @@ fn speed(ui: &mut Ui, video: &PlayerState, actions: &mut Vec<Action>) {
     }
 }
 
-/// A menu with a file's tracks. `off`: none is a choice too.
+/// A row of the panel with a list of the video's tracks. `off`: none is a choice too.
 fn tracks(ui: &mut Ui, name: &str, tracks: &[Track], off: bool, action: impl Fn(Option<i64>) -> Option<Action>, actions: &mut Vec<Action>) {
+    let text = |text: &str| egui::RichText::new(text).size(14.0);
+    let label = ui.label(text(name).color(TEXT));
+    let selected = tracks.iter().find(|track| track.selected);
+    let shown = selected.map_or(if tracks.is_empty() { "None" } else { "Off" }, |track| &track.title);
     ui.add_enabled_ui(!tracks.is_empty(), |ui| {
-        ui.menu_button(egui::RichText::new(name).size(13.0), |ui| {
-            egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
-                let none = off.then_some((None, "Off", !tracks.iter().any(|track| track.selected)));
-                let all = tracks.iter().map(|track| (Some(track.id), track.title.as_str(), track.selected));
-                for (id, title, selected) in none.into_iter().chain(all) {
-                    if ui.selectable_label(selected, title).clicked() {
-                        actions.extend(action(id));
-                        ui.close();
-                    }
+        let list = egui::ComboBox::from_id_salt(("tracks", name)).width(190.0).height(260.0).truncate();
+        let list = list.selected_text(text(shown)).show_ui(ui, |ui| {
+            let none = off.then_some((None, "Off", selected.is_none()));
+            let all = tracks.iter().map(|track| (Some(track.id), track.title.as_str(), track.selected));
+            for (id, title, selected) in none.into_iter().chain(all) {
+                if ui.selectable_label(selected, text(title)).clicked() {
+                    actions.extend(action(id));
                 }
-            });
+            }
         });
+        list.response.labelled_by(label.id);
     });
+    ui.end_row();
 }
 
 /// A button with a drawing on it, which gets the place and the line to draw with. True when it was clicked.
@@ -544,11 +553,10 @@ mod tests {
 
     #[test]
     fn a_video_has_all_its_controls_and_they_work() {
-        let track = Track { id: 7, title: "English".into(), selected: true };
-        let video = PlayerState { duration: 100.0, audio: vec![track.clone()], subtitles: vec![track], ..PlayerState::default() };
+        let video = PlayerState { duration: 100.0, ..PlayerState::default() };
         let ctx = Context::default();
         let (names, _) = run(&ctx, &model(Some(&video)), Vec::new());
-        for name in ["Play", "Timeline", "Mute", "Volume", "Slower", "Faster", "Audio", "Subtitles", "Fullscreen"] {
+        for name in ["Play", "Timeline", "Mute", "Volume", "Slower", "Faster", "Fullscreen"] {
             assert!(names.iter().any(|(other, _)| other == name), "no {name}: {names:?}");
         }
         for (name, action) in [
@@ -563,19 +571,37 @@ mod tests {
         let (_, actions) = run(&ctx, &model(Some(&video)), click(&names, "Timeline"));
         let [Action::SeekTo { seconds, exact: true }] = actions[..] else { panic!("{actions:?}") };
         assert!((seconds - 50.0).abs() < 1.0, "{seconds}");
-        // The menu opens, and has the tracks and a way to turn them off.
-        run(&ctx, &model(Some(&video)), click(&names, "Subtitles"));
-        let (names, _) = run(&ctx, &model(Some(&video)), Vec::new());
-        assert_eq!(run(&ctx, &model(Some(&video)), click(&names, "Off")).1, [Action::SelectSubtitle(None)]);
+    }
+
+    #[test]
+    fn the_panel_has_an_open_videos_tracks() {
+        let track = |id, title: &str, selected| Track { id, title: title.into(), selected };
+        let video = PlayerState { audio: vec![track(1, "Japanese", true), track(2, "French", false)], subtitles: vec![track(7, "English", true)], ..PlayerState::default() };
+        let open = |video| UiModel { settings: Some((Settings::default(), None)), ..model(video) };
+        for (list, choice, action) in [
+            ("Japanese", "French", Action::SelectAudio(2)),
+            ("English", "Off", Action::SelectSubtitle(None)),
+        ] {
+            let ctx = Context::default();
+            let (names, _) = run(&ctx, &open(Some(&video)), Vec::new());
+            assert!(!names.iter().any(|(name, _)| name == choice), "{names:?}");
+            run(&ctx, &open(Some(&video)), click(&names, list));
+            let (names, _) = run(&ctx, &open(Some(&video)), Vec::new());
+            assert_eq!(run(&ctx, &open(Some(&video)), click(&names, choice)).1, [action]);
+        }
+        // A video without any has empty lists, and an image has none.
+        for (video, wanted) in [(Some(&PlayerState::default()), 2), (None, 0)] {
+            let (names, _) = run(&Context::default(), &open(video), Vec::new());
+            assert_eq!(names.iter().filter(|(name, _)| name == "None").count(), wanted, "{names:?}");
+        }
     }
 
     #[test]
     fn the_other_controls_are_right_of_the_timeline_or_below_it_when_narrow() {
-        let track = Track { id: 7, title: "English".into(), selected: true };
         // (the widest texts there are)
-        let video = PlayerState { duration: 36_000.0, position: 35_999.0, speed: 0.25, audio: vec![track.clone()], subtitles: vec![track], ..PlayerState::default() };
-        const OTHERS: [&str; 6] = ["Volume", "Slower", "Faster", "Audio", "Subtitles", "Fullscreen"];
-        for (width, one_row) in [(480.0, false), (667.0, false), (668.0, true), (800.0, true), (3840.0, true)] {
+        let video = PlayerState { duration: 36_000.0, position: 35_999.0, speed: 0.25, ..PlayerState::default() };
+        const OTHERS: [&str; 4] = ["Volume", "Slower", "Faster", "Fullscreen"];
+        for (width, one_row) in [(480.0, false), (539.0, false), (540.0, true), (800.0, true), (3840.0, true)] {
             let (names, _) = run_in(vec2(width, 600.0), &Context::default(), &model(Some(&video)), Vec::new());
             let place = |name: &str| names.iter().find(|(other, _)| other == name).unwrap_or_else(|| panic!("no {name}: {names:?}")).1;
             let timeline = place("Timeline");
@@ -591,7 +617,7 @@ mod tests {
                 assert_eq!(place("Mute").center().y, timeline.center().y);
                 assert!(place("Mute").left() > timeline.right());
                 // Nothing is wasted between the last two.
-                assert!(place("Fullscreen").left() - place("Subtitles").right() < 12.0, "{:?}", (place("Subtitles"), place("Fullscreen")));
+                assert!(place("Fullscreen").left() - place("Faster").right() < 13.0, "{:?}", (place("Faster"), place("Fullscreen")));
             } else {
                 assert!(place("Mute").top() >= timeline.bottom());
             }

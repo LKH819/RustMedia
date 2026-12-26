@@ -45,7 +45,7 @@ A file can also be dropped on the window.
 | F | fullscreen | fullscreen |
 | Esc | leave fullscreen, then close | leave fullscreen, then close |
 
-Ctrl + , opens the settings.
+Ctrl + , or the gear in the title bar opens the settings. While a video is open, its audio track and subtitles are chosen there too.
 
 With the mouse, the same for images and videos. The gear in the title bar changes any of it:
 
