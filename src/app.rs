@@ -19,7 +19,7 @@ use crate::image::Picture;
 use crate::media::MediaKind;
 use crate::overlay::Overlay;
 use crate::session::{Layer, SHOW_ANYWAY, Session, Shown};
-use crate::settings::{LastWindow, Notches, Startup, Store};
+use crate::settings::{LastWindow, Notches, Repeat, Startup, Store};
 use crate::timings::{self, mark};
 use crate::ui::{AutoHide, TITLE_HEIGHT, UiModel};
 use crate::video::Player;
@@ -297,6 +297,7 @@ impl App {
         if let Some(sound) = self.settings.sound() {
             session.set_sound(sound);
         }
+        session.set_repeat(self.settings.get().repeat == Repeat::On);
         if self.options.mute {
             session.mute();
         }
@@ -602,6 +603,7 @@ impl App {
             Action::ChooseDefaultApps => crate::platform::choose_default_apps(),
             Action::ChangeSettings(settings) => {
                 self.settings.set(settings);
+                session.set_repeat(settings.repeat == Repeat::On);
                 window.request_redraw();
             }
             Action::Back if window.fullscreen().is_none() => event_loop.exit(),
@@ -861,8 +863,17 @@ impl ApplicationHandler<Wake> for App {
         match wake {
             Wake::Update => self.update(),
             Wake::Redraw => self.redraw(),
-            Wake::Settings if self.settings.update() && self.settings_open => self.redraw(),
-            Wake::Settings => {}
+            Wake::Settings => {
+                // (they were read late, or another window changed them)
+                if self.settings.update() {
+                    if let Some(session) = &mut self.session {
+                        session.set_repeat(self.settings.get().repeat == Repeat::On);
+                    }
+                    if self.settings_open || self.opacity > 0.0 {
+                        self.redraw();
+                    }
+                }
+            }
         }
         self.finish(event_loop);
     }

@@ -206,7 +206,9 @@ fn settings_panel(ctx: &Context, screen: Rect, settings: Settings, error: Option
     let width = 340.0_f32.min(screen.width() - 16.0);
     let place = pos2(screen.right() - width - 8.0, screen.top() + TITLE_HEIGHT + 4.0);
     let height = (screen.bottom() - place.y - 8.0).max(60.0);
-    Area::new(Id::unique("settings")).order(Order::Foreground).fixed_pos(place).constrain(false).show(ctx, |ui| {
+    // (without a size, egui gives it 400 points at most, and the rest has to be scrolled to)
+    let area = Area::new(Id::unique("settings")).order(Order::Foreground).fixed_pos(place).constrain(false);
+    area.default_size(vec2(width, height)).show(ctx, |ui| {
         let frame = egui::Frame::new().fill(Color32::from_gray(32)).stroke(Stroke::new(1.0, Color32::from_gray(70))).corner_radius(6.0);
         frame.inner_margin(12.0).show(ui, |ui| {
             ui.set_width(width - 26.0);
@@ -610,7 +612,9 @@ mod tests {
     fn the_panel_has_an_open_videos_tracks() {
         let track = |id, title: &str, selected| Track { id, title: title.into(), selected };
         let video = PlayerState { audio: vec![track(1, "Japanese", true), track(2, "French", false)], subtitles: vec![track(7, "English", true)], ..PlayerState::default() };
-        let open = |video| UiModel { settings: Some((Settings::default(), None)), ..model(video) };
+        // (so that Off is only in the subtitles' list)
+        let settings = Settings { repeat: crate::settings::Repeat::On, ..Settings::default() };
+        let open = |video| UiModel { settings: Some((settings, None)), ..model(video) };
         for (list, choice, action) in [
             ("Japanese", "French", Action::SelectAudio(2)),
             ("English", "Off", Action::SelectSubtitle(None)),
@@ -622,6 +626,10 @@ mod tests {
             let (names, _) = run(&ctx, &open(Some(&video)), Vec::new());
             assert_eq!(run(&ctx, &open(Some(&video)), click(&names, choice)).1, [action]);
         }
+        // All of it is there without scrolling, down to the last button.
+        let ctx = Context::default();
+        let (names, _) = run(&ctx, &open(Some(&video)), Vec::new());
+        assert_eq!(run(&ctx, &open(Some(&video)), click(&names, "Reset to defaults")).1, [Action::ChangeSettings(Settings::default())]);
         // A video without any has empty lists, and an image has none.
         for (video, wanted) in [(Some(&PlayerState::default()), 2), (None, 0)] {
             let (names, _) = run(&Context::default(), &open(video), Vec::new());
@@ -668,7 +676,7 @@ mod tests {
         let open = |settings| UiModel { settings: Some((settings, None)), ..model(None) };
         let now = Settings { double_click: Press::Mute, ..Settings::default() };
         let (names, _) = run(&ctx, &open(now), Vec::new());
-        for name in ["Click", "Double-click", "Middle-click", "Scroll", "Ctrl + scroll", "Side buttons", "Mute", "Jump", "5 seconds", "Startup size", "Fit the file"] {
+        for name in ["Click", "Double-click", "Middle-click", "Scroll", "Ctrl + scroll", "Side buttons", "Mute", "Jump", "5 seconds", "Loop videos", "Off", "Startup size", "Fit the file"] {
             assert!(names.iter().any(|(other, _)| other == name), "no {name}: {names:?}");
         }
         // Its list opens, and a choice in it is the new setting.

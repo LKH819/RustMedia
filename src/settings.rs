@@ -169,6 +169,29 @@ impl Choice for Jump {
     }
 }
 
+/// Whether a video starts again when it ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Repeat {
+    Off,
+    On,
+}
+
+impl Choice for Repeat {
+    fn key(self) -> &'static str {
+        match self {
+            Repeat::Off => "off",
+            Repeat::On => "on",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Repeat::Off => "Off",
+            Repeat::On => "On",
+        }
+    }
+}
+
 /// How large the window is when it opens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Startup {
@@ -259,6 +282,7 @@ pub struct Settings {
     pub ctrl_scroll: Turn,
     pub side_buttons: Turn,
     pub jump: Jump,
+    pub repeat: Repeat,
     pub startup: Startup,
 }
 
@@ -272,6 +296,7 @@ impl Default for Settings {
             ctrl_scroll: Turn::Zoom,
             side_buttons: Turn::Files,
             jump: FIVE_SECONDS,
+            repeat: Repeat::Off,
             startup: Startup::File,
         }
     }
@@ -297,6 +322,7 @@ const JUMP: &[Jump] = &[
     Jump(30, "30", "30 seconds"),
     Jump(60, "60", "60 seconds"),
 ];
+const REPEAT: &[Repeat] = &[Repeat::Off, Repeat::On];
 const STARTUP: &[Startup] = &[Startup::File, Startup::Last, Startup::Maximized, Startup::Fullscreen];
 
 /// The file's lines, as names with what they are set to.
@@ -317,6 +343,7 @@ impl Settings {
         visitor.setting("ctrl_scroll", "Ctrl + scroll", WHEEL, &mut self.ctrl_scroll);
         visitor.setting("side_buttons", "Side buttons", SIDE, &mut self.side_buttons);
         visitor.setting("jump_seconds", "Jump", JUMP, &mut self.jump);
+        visitor.setting("loop_videos", "Loop videos", REPEAT, &mut self.repeat);
         visitor.setting("startup_size", "Startup size", STARTUP, &mut self.startup);
     }
 
@@ -530,6 +557,7 @@ mod tests {
         ctrl_scroll: Turn::Jump,
         side_buttons: Turn::Jump,
         jump: JUMP[4],
+        repeat: Repeat::On,
         startup: Startup::Last,
     };
     const LAST: LastWindow = LastWindow { size: (960, 600), maximized: true };

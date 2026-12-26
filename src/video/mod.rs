@@ -38,6 +38,8 @@ pub enum Command {
     SetMute(bool),
     /// 1.0 is normal.
     SetSpeed(f64),
+    /// Whether every video starts again when it ends.
+    SetRepeat(bool),
     /// Plays the audio track with this [`Track::id`].
     SelectAudio(i64),
     /// Shows the subtitle track with this [`Track::id`], or none.
@@ -551,6 +553,8 @@ fn run(mpv: &Mpv, shared: &Shared, file: &mut File, command: Command) -> Result<
         Command::SetVolume(volume) => set("volume", &volume.clamp(0.0, 100.0).to_string()),
         Command::SetMute(muted) => set("mute", if muted { "yes" } else { "no" }),
         Command::SetSpeed(speed) => set("speed", &speed.to_string()),
+        // (an image never ends, so this leaves it alone)
+        Command::SetRepeat(repeat) => set("loop-file", if repeat { "inf" } else { "no" }),
         Command::SetZoom(zoom, x, y) => {
             set("video-zoom", &zoom.to_string())?;
             set("video-pan-x", &x.to_string())?;

@@ -60,6 +60,8 @@ With the mouse, the same for images and videos. The gear in the title bar change
 
 A jump in a video is 5 seconds at first, and can be 3 to 60. The two buttons beside play, the keys and the mouse all use it.
 
+Videos stop at their end, or start again when "Loop videos" is on in the settings.
+
 On the volume, the percentage beside the speaker, scrolling always changes the volume.
 
 A zoomed picture or video is moved by dragging it.

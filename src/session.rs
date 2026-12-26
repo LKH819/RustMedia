@@ -156,6 +156,7 @@ pub struct Session {
     /// The person changed one of these two.
     sound_changed: bool,
     speed: f64,
+    repeat: bool,
 }
 
 impl Session {
@@ -177,6 +178,7 @@ impl Session {
             muted: false,
             sound_changed: false,
             speed: 1.0,
+            repeat: false,
         }
     }
 
@@ -216,6 +218,7 @@ impl Session {
             player.send(Command::SetVolume(self.volume));
             player.send(Command::SetMute(self.muted));
             player.send(Command::SetSpeed(self.speed));
+            player.send(Command::SetRepeat(self.repeat));
             player
         });
         player.send(Command::Open(path));
@@ -474,6 +477,16 @@ impl Session {
     /// Starts as loud as this. For before the first file.
     pub fn set_sound(&mut self, sound: Sound) {
         (self.volume, self.muted) = (f64::from(sound.volume), sound.muted);
+    }
+
+    /// Whether videos start again when they end, the open one too.
+    pub fn set_repeat(&mut self, repeat: bool) {
+        if repeat != self.repeat {
+            self.repeat = repeat;
+            if let Some(player) = &self.player {
+                player.send(Command::SetRepeat(repeat));
+            }
+        }
     }
 
     /// How loud videos are, if the person changed that.
@@ -747,6 +760,33 @@ mod tests {
         assert_eq!(session.changed_sound(), Some(Sound { volume: 55, muted: true }));
         act(&mut session, Action::VolumeBy(-21.6));
         assert_eq!(session.changed_sound(), Some(Sound { volume: 33, muted: true }));
+    }
+
+    #[test]
+    fn a_video_starts_again_only_while_that_is_set() {
+        let (mut session, dir) = session(&[("clip.mp4", "1.mp4")]);
+        let near_the_end = |session: &mut Session| {
+            let seconds = state(session).duration - 0.3;
+            act(session, Action::SeekTo { seconds, exact: true });
+            wait_for(session, "near the end", |s| state(s).position > seconds - 0.1);
+        };
+        let starts_again = |session: &mut Session| wait_for(session, "the start again", |s| playing(s) && state(s).position < 0.8);
+        session.set_repeat(true);
+        session.open(&dir.path().join("1.mp4"), Instant::now());
+        wait_for(&mut session, "video", playing);
+        for _ in 0..2 {
+            near_the_end(&mut session);
+            starts_again(&mut session);
+        }
+        // It can be changed while the video plays.
+        session.set_repeat(false);
+        near_the_end(&mut session);
+        wait_for(&mut session, "the end", |s| state(s).ended);
+        act(&mut session, Action::TogglePlay);
+        starts_again(&mut session);
+        session.set_repeat(true);
+        near_the_end(&mut session);
+        starts_again(&mut session);
     }
 
     #[test]
