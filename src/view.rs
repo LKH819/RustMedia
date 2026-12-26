@@ -47,6 +47,36 @@ pub fn remembered_window_size(points: (u32, u32), screen: (u32, u32), scale: f64
     (side(points.0, SMALLEST_WINDOW.0, screen.0), side(points.1, SMALLEST_WINDOW.1, screen.1))
 }
 
+/// A part of the desktop, in its pixels: a screen, or what the taskbar leaves of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Area {
+    pub corner: (i32, i32),
+    pub size: (u32, u32),
+}
+
+impl Area {
+    pub fn middle(&self) -> (i32, i32) {
+        (self.corner.0 + (self.size.0 / 2) as i32, self.corner.1 + (self.size.1 / 2) as i32)
+    }
+
+    pub fn contains(&self, (x, y): (i32, i32)) -> bool {
+        let within = |at: i32, start: i32, length: u32| at >= start && at.abs_diff(start) < length;
+        within(x, self.corner.0, self.size.0) && within(y, self.corner.1, self.size.1)
+    }
+
+    /// The corner of a window that has its middle here, or as near as it can be with the whole window in the area. A larger one
+    /// starts at the area's corner: the title bar is at the top.
+    pub fn place(&self, window: (u32, u32), middle: (i32, i32)) -> (i32, i32) {
+        let along = |middle: i32, size: u32, start: i32, length: u32| {
+            (middle - (size / 2) as i32).min(start + length.saturating_sub(size) as i32).max(start)
+        };
+        (
+            along(middle.0, window.0, self.corner.0, self.size.0),
+            along(middle.1, window.1, self.corner.1, self.size.1),
+        )
+    }
+}
+
 /// A picture's place in a window, in screen pixels.
 #[derive(Clone, Debug)]
 pub struct View {
@@ -274,6 +304,22 @@ mod tests {
         assert_eq!(remembered_window_size((960, 600), (3840, 2160), 1.5), (1440, 900));
         assert_eq!(remembered_window_size((3000, 2000), (1920, 1080), 1.0), (1920, 1080));
         assert_eq!(remembered_window_size((10, 10), (1920, 1080), 1.0), (480, 320));
+    }
+
+    #[test]
+    fn a_window_opens_around_the_last_place_and_stays_on_the_screen() {
+        // A screen left of the main one, and lower.
+        let left = Area { corner: (-3440, 378), size: (3440, 1440) };
+        assert_eq!(left.middle(), (-1720, 1098));
+        assert!(left.contains((-3440, 378)) && left.contains((-1, 1817)));
+        assert!(!left.contains((0, 1000)) && !left.contains((-1720, 377)) && !left.contains((-3441, 1000)));
+        assert_eq!(left.place((1000, 600), (-2000, 1000)), (-2500, 700));
+        // Whatever the file's size, the middle is the same, until an edge is in the way.
+        let window = Area { corner: left.place((1001, 601), (-2000, 1000)), size: (1001, 601) };
+        assert_eq!(window.middle(), (-2000, 1000));
+        assert_eq!(left.place((1000, 600), (-3400, 400)), (-3440, 378));
+        assert_eq!(left.place((1000, 600), (-10, 1800)), (-1000, 1218));
+        assert_eq!(left.place((4000, 2000), (-10, 1800)), left.corner);
     }
 
     #[test]

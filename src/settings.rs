@@ -272,6 +272,35 @@ impl Sound {
     }
 }
 
+/// Where the window's middle was when it was closed, in pixels of the whole desktop. The middle, because the next file may need
+/// a window of another size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Place(pub i32, pub i32);
+
+/// Its name in the file.
+const PLACE: &str = "last_place";
+
+impl Place {
+    /// From 1920,1080. A screen left of the main one has negative numbers.
+    fn parse(text: &str) -> Option<Place> {
+        let (x, y) = text.split_once(',')?;
+        let along = |along: &str| along.trim().parse().ok().filter(|along| (-1_000_000..=1_000_000).contains(along));
+        Some(Place(along(x)?, along(y)?))
+    }
+
+    fn text(self) -> String {
+        format!("{},{}", self.0, self.1)
+    }
+}
+
+/// What the last window left for the next one, as far as it was kept.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Last {
+    pub window: Option<LastWindow>,
+    pub place: Option<Place>,
+    pub sound: Option<Sound>,
+}
+
 /// Everything that can be set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Settings {
@@ -379,8 +408,7 @@ impl Settings {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Kept {
     settings: Settings,
-    last: Option<LastWindow>,
-    sound: Option<Sound>,
+    last: Last,
 }
 
 impl Kept {
@@ -388,8 +416,12 @@ impl Kept {
         // (no file is how everyone starts)
         let text = std::fs::read(path).map(|bytes| String::from_utf8_lossy(&bytes).into_owned()).unwrap_or_default();
         let value = |name| entries(&text).find(|(key, _)| *key == name).map(|(_, value)| value);
-        let (last, sound) = (value(LAST_WINDOW).and_then(LastWindow::parse), value(SOUND).and_then(Sound::parse));
-        Kept { settings: Settings::parse(&text), last, sound }
+        let last = Last {
+            window: value(LAST_WINDOW).and_then(LastWindow::parse),
+            place: value(PLACE).and_then(Place::parse),
+            sound: value(SOUND).and_then(Sound::parse),
+        };
+        Kept { settings: Settings::parse(&text), last }
     }
 
     fn write(self, path: &Path) -> std::io::Result<()> {
@@ -398,9 +430,10 @@ impl Kept {
         }
         // (beside it first: whatever happens, there is always one whole file)
         let new = path.with_extension(format!("{}.new", std::process::id()));
-        let last = self.last.map(|last| format!("{LAST_WINDOW} = \"{}\"\n", last.text())).unwrap_or_default();
-        let sound = self.sound.map(|sound| format!("{SOUND} = \"{}\"\n", sound.text())).unwrap_or_default();
-        std::fs::write(&new, self.settings.text() + &last + &sound)?;
+        let Last { window, place, sound } = self.last;
+        let last = [(LAST_WINDOW, window.map(LastWindow::text)), (PLACE, place.map(Place::text)), (SOUND, sound.map(Sound::text))];
+        let last: String = last.into_iter().filter_map(|(key, text)| Some(format!("{key} = \"{}\"\n", text?))).collect();
+        std::fs::write(&new, self.settings.text() + &last)?;
         std::fs::rename(&new, path).inspect_err(|_| _ = std::fs::remove_file(&new))
     }
 }
@@ -410,7 +443,7 @@ enum Task {
     Read(u64),
     Write(Settings),
     /// What is `None` stays as it is in the file.
-    Remember(Option<LastWindow>, Option<Sound>),
+    Remember(Last),
 }
 
 /// What it answers.
@@ -422,8 +455,7 @@ enum Answer {
 /// The settings that count now. The file is read and written on another thread, as a disk may take its time.
 pub struct Store {
     settings: Settings,
-    last: Option<LastWindow>,
-    sound: Option<Sound>,
+    last: Last,
     changes: u64,
     error: Option<String>,
     /// `None` only while it is dropped.
@@ -446,10 +478,10 @@ impl Store {
                     (Task::Write(settings), Some(path)) => {
                         Answer::Written(Kept { settings, ..Kept::read(path) }.write(path).map_err(|e| e.to_string()))
                     }
-                    (Task::Remember(last, sound), Some(path)) => {
-                        let kept = Kept::read(path);
-                        let kept = Kept { last: last.or(kept.last), sound: sound.or(kept.sound), ..kept };
-                        Answer::Written(kept.write(path).map_err(|e| e.to_string()))
+                    (Task::Remember(last), Some(path)) => {
+                        let Kept { settings, last: old } = Kept::read(path);
+                        let last = Last { window: last.window.or(old.window), place: last.place.or(old.place), sound: last.sound.or(old.sound) };
+                        Answer::Written(Kept { settings, last }.write(path).map_err(|e| e.to_string()))
                     }
                     (Task::Read(_), None) => continue,
                     (Task::Write(_) | Task::Remember(..), None) => Answer::Written(Err("there is no folder for settings".into())),
@@ -458,7 +490,7 @@ impl Store {
                 wake();
             }
         });
-        let store = Store { settings: Settings::default(), last: None, sound: None, changes: 0, error: None, tasks: Some(tasks), answers, thread: Some(thread) };
+        let store = Store { settings: Settings::default(), last: Last::default(), changes: 0, error: None, tasks: Some(tasks), answers, thread: Some(thread) };
         store.reload();
         store
     }
@@ -494,27 +526,22 @@ impl Store {
         match answer {
             // (what was read before the last change is old)
             Answer::Read(changes, kept) if changes == self.changes => {
-                (self.settings, self.last, self.sound) = (kept.settings, kept.last, kept.sound);
+                (self.settings, self.last) = (kept.settings, kept.last);
             }
             Answer::Read(..) => {}
             Answer::Written(result) => self.error = result.err(),
         }
     }
 
-    /// How large the last window was, if that was kept.
-    pub fn last_window(&self) -> Option<LastWindow> {
+    /// What the last window left.
+    pub fn last(&self) -> Last {
         self.last
     }
 
-    /// How loud videos were last, if that was kept.
-    pub fn sound(&self) -> Option<Sound> {
-        self.sound
-    }
-
-    /// Keeps how large this window is and how loud its videos are, for the next one. What is `None` stays as it was.
-    pub fn remember(&self, last: Option<LastWindow>, sound: Option<Sound>) {
-        if last.is_some() || sound.is_some() {
-            self.ask(Task::Remember(last, sound));
+    /// Keeps what this window leaves for the next one. What is `None` stays as it was.
+    pub fn remember(&self, last: Last) {
+        if last != Last::default() {
+            self.ask(Task::Remember(last));
         }
     }
 
@@ -622,20 +649,24 @@ mod tests {
             store
         };
         let mut first = open();
-        assert_eq!(first.last_window(), None);
+        assert_eq!(first.last(), Last::default());
         first.set(OTHER);
         let second = open(); // (opened before the first one closes, so it may not know the change)
-        first.remember(Some(LAST), None);
+        let place = Some(Place(-1720, 1098));
+        first.remember(Last { window: Some(LAST), place, sound: None });
         drop(first);
-        assert_eq!(Kept::read(&path), Kept { settings: OTHER, last: Some(LAST), sound: None });
+        assert_eq!(Kept::read(&path), Kept { settings: OTHER, last: Last { window: Some(LAST), place, sound: None } });
         let small = LastWindow { size: (480, 320), maximized: false };
-        second.remember(Some(small), None);
+        second.remember(Last { window: Some(small), ..Last::default() });
         drop(second);
-        assert_eq!(Kept::read(&path), Kept { settings: OTHER, last: Some(small), sound: None }, "closing a window changes no setting");
+        // (the second window was not moved, so the first one's place stays)
+        let last = Last { window: Some(small), place, sound: None };
+        assert_eq!(Kept::read(&path), Kept { settings: OTHER, last }, "closing a window changes no setting");
         let mut third = open();
+        assert_eq!(third.last(), last);
         third.set(Settings::default());
         drop(third);
-        assert_eq!(Kept::read(&path), Kept { settings: Settings::default(), last: Some(small), sound: None });
+        assert_eq!(Kept::read(&path), Kept { settings: Settings::default(), last });
     }
 
     #[test]
@@ -648,20 +679,20 @@ mod tests {
             store
         };
         let first = open();
-        assert_eq!(first.sound(), None);
-        first.remember(None, None);
+        assert_eq!(first.last(), Last::default());
+        first.remember(Last::default());
         drop(first);
         assert!(!path.exists(), "nothing was changed, so nothing is written");
         let (first, mut second) = (open(), open());
         let quiet = Sound { volume: 35, muted: true };
-        first.remember(None, Some(quiet));
+        first.remember(Last { sound: Some(quiet), ..Last::default() });
         drop(first);
         // The other window knows nothing of it, and does not undo it with what it saves.
         second.set(OTHER);
-        second.remember(Some(LAST), None);
+        second.remember(Last { window: Some(LAST), ..Last::default() });
         drop(second);
-        assert_eq!(open().sound(), Some(quiet));
-        assert_eq!(Kept::read(&path), Kept { settings: OTHER, last: Some(LAST), sound: Some(quiet) });
+        assert_eq!(open().last().sound, Some(quiet));
+        assert_eq!(Kept::read(&path), Kept { settings: OTHER, last: Last { window: Some(LAST), place: None, sound: Some(quiet) } });
     }
 
     #[test]
@@ -678,6 +709,15 @@ mod tests {
         assert_eq!(LastWindow::parse("960x600 maximized"), Some(LAST));
         for text in ["", "x", "960", "0x600", "-5x600", "960x600000000", "960xNaN", "99999999999999x5"] {
             assert_eq!(LastWindow::parse(text), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_last_place_that_makes_no_sense_is_none() {
+        assert_eq!(Place::parse("-1720,1098"), Some(Place(-1720, 1098)));
+        assert_eq!(Place::parse(&Place(0, -5).text()), Some(Place(0, -5)));
+        for text in ["", ",", "5", "5,", "5,x", "1.5,2", "NaN,0", "99999999999999,5", "2147483647,0", "1,2,3"] {
+            assert_eq!(Place::parse(text), None, "{text:?}");
         }
     }
 

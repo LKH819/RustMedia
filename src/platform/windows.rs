@@ -26,6 +26,7 @@ use windows::core::{HSTRING, Interface, w};
 
 use crate::image::Picture;
 use crate::image::decode::{self, Fixes};
+use crate::view::Area;
 
 pub use self::install::{choose_default_apps, installer_step, is_installed, join_taskbar_button};
 
@@ -57,6 +58,17 @@ pub fn cloak(window: &winit::window::Window, on: bool) {
     let on = windows::core::BOOL::from(on);
     // SAFETY: the window lives through the call, and the value is a live local of the size that is given.
     let _ = unsafe { DwmSetWindowAttribute(HWND(handle.hwnd.get() as *mut _), DWMWA_CLOAK, (&raw const on).cast(), size_of_val(&on) as u32) };
+}
+
+/// What the taskbar leaves of a screen. `None` if Windows does not say.
+pub fn free_area(monitor: &winit::monitor::MonitorHandle) -> Option<Area> {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO};
+    use winit::platform::windows::MonitorHandleExtWindows;
+    let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    // SAFETY: the struct is a live local that says how large it is. A screen that is gone makes the call fail.
+    unsafe { GetMonitorInfoW(HMONITOR(monitor.hmonitor() as *mut _), &mut info) }.ok().ok()?;
+    let free = info.rcWork;
+    Some(Area { corner: (free.left, free.top), size: ((free.right - free.left) as u32, (free.bottom - free.top) as u32) })
 }
 
 /// How long ago this process was created. Zero if Windows does not say.

@@ -69,6 +69,10 @@ A zoomed picture or video is moved by dragging it.
 The settings also have the startup size: as large as the file (at first), the same as last time, maximized, or fullscreen. The
 choices are kept in `%APPDATA%\RustMedia\settings.toml`. The volume, and whether the sound is off, are kept there too when a
 window in which you changed them is closed.
+
+A window opens where the last one was closed, on the same screen. It opens in the middle until you have moved one, and when that
+screen is no longer connected.
+
 Dragging moves a zoomed image, and otherwise the window.
 
 ## Speed
