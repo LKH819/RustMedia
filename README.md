@@ -78,11 +78,15 @@ choose that, on Windows' own page.
 
 - **Portable:** the
   [zip](https://github.com/LKH819/RustMedia/releases/latest/download/RustMediaPlayer-win-Portable.zip) runs without installing.
-- **Updating:** RustMedia does not update itself yet. A newer installer replaces the program, and keeps your settings and defaults.
+  Extract all of it into a folder you will keep, and open `RustMedia.exe` there. **Choose default apps** works in it too: it adds
+  this copy to Windows' list of apps first. After moving the folder, press it once more, and what you chose works again.
+- **Updating:** RustMedia does not update itself yet. A newer installer, or a newer zip extracted over the old folder, replaces the
+  program, and keeps your settings and defaults.
 - **Another folder:** it goes into `%LOCALAPPDATA%\RustMediaPlayer`, or elsewhere with
   `RustMediaPlayer-win-Setup.exe --installto <folder>`.
 - **Uninstall** it like any app, from Windows' Settings › Apps. That removes its file types, your settings and everything else it
-  wrote.
+  wrote. For the portable copy, run `current\rustmedia.exe --veloapp-uninstall` in its folder, which does the same, and then delete
+  the folder.
 
 </details>
 
@@ -166,7 +170,8 @@ any time:
 - your settings, in `%APPDATA%\RustMedia\settings.toml`, once you change one, the volume, or where the window is;
 - mpv's translated graphics code, about 60 KB in `%LOCALAPPDATA%\RustMedia\shaders`, so that later starts are faster.
 
-The installer also enters its file types into your own part of the registry, under `Software\Classes` and `Software\RustMedia`.
+The installer also enters its file types into your own part of the registry, under `Software\Classes` and `Software\RustMedia`. The
+portable copy does so only when you press **Choose default apps**.
 Uninstalling removes all of it.
 
 ## Build from source

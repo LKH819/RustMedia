@@ -28,7 +28,7 @@ use crate::image::Picture;
 use crate::image::decode::{self, Fixes};
 use crate::view::Area;
 
-pub use self::install::{choose_default_apps, installer_step, is_installed, join_taskbar_button};
+pub use self::install::{can_be_default, choose_default_apps, installer_step, join_taskbar_button};
 
 /// Keeps the screen on and the computer awake, or no longer. Lasts while the calling thread lives.
 pub fn keep_display_awake(on: bool) {

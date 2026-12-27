@@ -41,8 +41,8 @@ pub struct UiModel<'a> {
     pub error: Option<&'a str>,
     /// The settings, while their panel is open, and why the last change could not be saved.
     pub settings: Option<(Settings, Option<&'a str>)>,
-    /// This copy is in the system's list of default apps, so it can be chosen there.
-    pub installed: bool,
+    /// This copy can be chosen in the system's list of default apps.
+    pub can_be_default: bool,
     /// There is no window's edge or title to use, but a whole screen.
     pub fullscreen: bool,
     /// Of the title bar and controls. Messages always show.
@@ -101,7 +101,7 @@ pub fn draw(ctx: &Context, model: &UiModel) -> Vec<Action> {
         message(ctx, screen, model.name, error);
     } else if model.name.is_empty() {
         message(ctx, screen, "RustMedia", "Drop an image or a video here to open it");
-        if model.installed {
+        if model.can_be_default {
             let place = screen.center() + vec2(0.0, 58.0);
             Area::new(Id::unique("start")).order(Order::Middle).pivot(Align2::CENTER_CENTER).fixed_pos(place).show(ctx, |ui| {
                 default_apps(ui, &mut actions);
@@ -238,7 +238,7 @@ fn settings_panel(ctx: &Context, screen: Rect, settings: Settings, error: Option
                     if ui.button(egui::RichText::new("Reset to defaults").size(14.0)).clicked() {
                         wanted = Settings::default();
                     }
-                    if model.installed {
+                    if model.can_be_default {
                         default_apps(ui, actions);
                     }
                 });
@@ -539,7 +539,7 @@ mod tests {
 
     fn model<'a>(video: Option<&'a PlayerState>) -> UiModel<'a> {
         let image = video.is_none().then_some(((6000, 4000), 0.38));
-        UiModel { name: "a file", position: Some((12, 340)), image, video, jump: 60, error: None, settings: None, installed: false, fullscreen: false, opacity: 1.0 }
+        UiModel { name: "a file", position: Some((12, 340)), image, video, jump: 60, error: None, settings: None, can_be_default: false, fullscreen: false, opacity: 1.0 }
     }
 
     /// Draws twice, as egui needs to know its layout, and returns the names a screen reader gets, with the actions.
@@ -693,17 +693,17 @@ mod tests {
     }
 
     #[test]
-    fn default_apps_can_be_chosen_only_when_installed() {
-        for (installed, wanted) in [(true, vec![Action::ChooseDefaultApps]), (false, vec![])] {
+    fn default_apps_can_be_chosen_only_when_possible() {
+        for (can_be_default, wanted) in [(true, vec![Action::ChooseDefaultApps]), (false, vec![])] {
             // In the empty window, though the title bar is hidden, and in the settings.
-            let empty = UiModel { name: "", opacity: 0.0, installed, ..model(None) };
-            let panel = UiModel { settings: Some((Settings::default(), None)), installed, ..model(None) };
+            let empty = UiModel { name: "", opacity: 0.0, can_be_default, ..model(None) };
+            let panel = UiModel { settings: Some((Settings::default(), None)), can_be_default, ..model(None) };
             for model in [empty, panel] {
                 let ctx = Context::default();
                 run(&ctx, &model, Vec::new());
                 let (names, _) = run(&ctx, &model, Vec::new());
                 let there = names.iter().any(|(name, _)| name == "Choose default apps");
-                assert_eq!(there, installed, "{names:?}");
+                assert_eq!(there, can_be_default, "{names:?}");
                 if there {
                     assert_eq!(run(&ctx, &model, click(&names, "Choose default apps")).1, wanted);
                 }

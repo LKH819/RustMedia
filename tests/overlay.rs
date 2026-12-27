@@ -22,7 +22,7 @@ fn draw(overlay: &mut Overlay, gpu: &mut dyn Gpu, model: &UiModel) -> Vec<Action
 }
 
 fn model<'a>(name: &'a str, video: Option<&'a PlayerState>, opacity: f32) -> UiModel<'a> {
-    UiModel { name, position: Some((1, 2)), image: None, video, jump: 5, error: None, settings: None, installed: false, fullscreen: false, opacity }
+    UiModel { name, position: Some((1, 2)), image: None, video, jump: 5, error: None, settings: None, can_be_default: false, fullscreen: false, opacity }
 }
 
 #[test]

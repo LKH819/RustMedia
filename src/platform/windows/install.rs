@@ -1,7 +1,8 @@
-//! What Windows has to know when RustMedia is installed: which files it opens, and how it is started for them.
+//! What Windows has to know before RustMedia can be a default app: which files it opens, and how it is started for them.
 //!
 //! The installer is made with Velopack (see `scripts/package.ps1`). It starts the program at each step, and the program then does
-//! its part, without a window, and ends.
+//! its part, without a window, and ends. A portable copy has no installer: it enters itself when the person asks for the page with
+//! the default apps, and never before.
 
 use std::ffi::OsString;
 use std::io;
@@ -44,27 +45,55 @@ pub fn installer_step() -> Option<u8> {
         // (the old version, before it is replaced: the new one says what is different)
         _ => return Some(0),
     };
-    // SAFETY: no pointers. It tells Explorer to read the file types again.
-    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
+    file_types_changed();
     // (the installer says so when a step failed)
     Some(result.is_err().into())
 }
 
-/// Whether this copy was installed. A copy that was only unpacked or built is not in Windows' list of default apps.
-pub fn is_installed() -> bool {
-    static INSTALLED: OnceLock<bool> = OnceLock::new();
-    *INSTALLED.get_or_init(|| std::env::current_exe().is_ok_and(|program| is_installed_at(&program)))
+/// Where this copy of the program came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Origin {
+    /// The installer put it here, and entered it into Windows' list of default apps.
+    Installed,
+    /// It was unpacked from the zip, and is not in that list unless it was asked to be.
+    Portable,
+    /// It was built here, or copied without the rest. It may be gone or replaced at any time, so it is never entered.
+    Loose,
+}
+
+fn origin() -> Origin {
+    static ORIGIN: OnceLock<Origin> = OnceLock::new();
+    *ORIGIN.get_or_init(|| std::env::current_exe().map_or(Origin::Loose, |program| origin_of(&program)))
 }
 
 /// Velopack puts the program into a folder `current`, its own one beside it, and a mark there when it was only unpacked.
-fn is_installed_at(program: &Path) -> bool {
-    let Some(folder) = program.parent().filter(|folder| folder.file_name().is_some_and(|name| name == "current")) else { return false };
-    folder.with_file_name("Update.exe").is_file() && !folder.with_file_name(".portable").exists()
+fn origin_of(program: &Path) -> Origin {
+    let Some(folder) = program.parent().filter(|folder| folder.file_name().is_some_and(|name| name == "current")) else {
+        return Origin::Loose;
+    };
+    if !folder.with_file_name("Update.exe").is_file() {
+        Origin::Loose
+    } else if folder.with_file_name(".portable").exists() {
+        Origin::Portable
+    } else {
+        Origin::Installed
+    }
+}
+
+/// Whether [`choose_default_apps`] works for this copy.
+pub fn can_be_default() -> bool {
+    origin() != Origin::Loose
+}
+
+/// Tells Explorer to read the file types again.
+fn file_types_changed() {
+    // SAFETY: no pointers.
+    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
 }
 
 /// Gives the windows the name that the Start menu entry has, so that they share its button in the taskbar.
 pub fn join_taskbar_button() {
-    if is_installed() {
+    if origin() == Origin::Installed {
         // SAFETY: the text lives through the call.
         let _ = unsafe { SetCurrentProcessExplicitAppUserModelID(&HSTRING::from(format!("velopack.{PACKAGE}"))) };
     }
@@ -74,6 +103,15 @@ pub fn join_taskbar_button() {
 pub fn choose_default_apps() {
     // (starting the settings app takes a while)
     std::thread::spawn(|| {
+        // The page only knows programs that are entered. A portable copy enters itself again each time: its folder may have moved,
+        // and what was chosen before then works again.
+        if origin() == Origin::Portable {
+            if let Err(error) = std::env::current_exe().and_then(|program| register(HKEY_CURRENT_USER, &program)) {
+                super::report(&format!("RustMedia could not be added to Windows' list of default apps: {error}"));
+                return;
+            }
+            file_types_changed();
+        }
         let page = HSTRING::from(format!("ms-settings:defaultapps?registeredAppUser={NAME}"));
         // SAFETY: the texts live through the calls, and COM is this thread's own.
         unsafe {
@@ -109,7 +147,7 @@ fn register(root: HKEY, program: &Path) -> io::Result<()> {
         set(root, &format!(r"{ABILITIES}\FileAssociations"), &format!(".{extension}"), &class)?;
     }
     set(root, ABILITIES, "ApplicationName", NAME)?;
-    set(root, ABILITIES, "ApplicationDescription", "A small, fast image and video player")?;
+    set(root, ABILITIES, "ApplicationDescription", "A small, fast viewer for images and videos")?;
     set(root, ABILITIES, "ApplicationIcon", &icon)?;
     // The last one: from now on Windows offers it.
     set(root, REGISTERED, NAME, ABILITIES)
@@ -319,17 +357,17 @@ mod tests {
     }
 
     #[test]
-    fn only_an_installed_copy_counts_as_one() {
+    fn a_copy_knows_where_it_came_from() {
         let dir = tempfile::tempdir().unwrap();
         let program = dir.path().join("current").join("rustmedia.exe");
         std::fs::create_dir(program.parent().unwrap()).unwrap();
-        assert!(!is_installed_at(&program));
+        assert_eq!(origin_of(&program), Origin::Loose);
         std::fs::write(dir.path().join("Update.exe"), "").unwrap();
-        assert!(is_installed_at(&program));
-        assert!(!is_installed_at(&dir.path().join("release").join("rustmedia.exe")));
+        assert_eq!(origin_of(&program), Origin::Installed);
+        assert_eq!(origin_of(&dir.path().join("release").join("rustmedia.exe")), Origin::Loose);
         std::fs::write(dir.path().join(".portable"), "").unwrap();
-        assert!(!is_installed_at(&program));
-        assert!(!is_installed(), "the tests are not installed");
+        assert_eq!(origin_of(&program), Origin::Portable);
+        assert!(!can_be_default(), "the tests are never entered into the person's registry");
     }
 
     #[test]

@@ -585,7 +585,7 @@ impl App {
             // (while the next file opens, the name is that file's already)
             error: if let (Shown::Error(reason), None) = (session.shown(), session.opening_since()) { Some(reason) } else { None },
             settings: self.settings_open.then(|| (self.settings.get(), self.settings.error())),
-            installed: crate::platform::is_installed(),
+            can_be_default: crate::platform::can_be_default(),
             fullscreen,
             opacity: self.opacity,
         };
