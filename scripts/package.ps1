@@ -1,6 +1,8 @@
 # Builds the installer and the zip into dist\. Needs the .NET SDK, for Velopack's tool. The version is the one in Cargo.toml.
+# A release on GitHub needs the installer, the zip, the .nupkg and releases.win.json: copies out there update themselves with the last two.
 $ErrorActionPreference = 'Stop'
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+# (the same as in Cargo.toml)
 $velopack = '1.2.161'
 $version = [regex]::Match([IO.File]::ReadAllText((Join-Path $root 'Cargo.toml')), '(?m)^version = "(.+)"').Groups[1].Value
 if (-not $version) { throw 'Cargo.toml has no version' }

@@ -41,7 +41,7 @@
     </td>
     <td width="33%" valign="top">
       <b>Free and private</b><br>
-      No account, no ads, and it never uses the network. It never changes your files. MIT licensed, every line here to read.
+      No account, no ads, and it reports nothing to anyone. It never changes your files. MIT licensed, every line here to read.
     </td>
   </tr>
 </table>
@@ -80,8 +80,10 @@ choose that, on Windows' own page.
   [zip](https://github.com/LKH819/RustMedia/releases/latest/download/RustMediaPlayer-win-Portable.zip) runs without installing.
   Extract all of it into a folder you will keep, and open `RustMedia.exe` there. **Choose default apps** works in it too: it adds
   this copy to Windows' list of apps first. After moving the folder, press it once more, and what you chose works again.
-- **Updating:** RustMedia does not update itself yet. A newer installer, or a newer zip extracted over the old folder, replaces the
-  program, and keeps your settings and defaults.
+- **Updating:** RustMedia updates itself, installed or portable. After you close it, and at most once a day, it looks here for a
+  newer version, downloads it, and puts it in place once no window has been open for half a minute. Your settings and defaults
+  stay. To do it yourself, turn off **Auto-update** in the settings, and run a newer installer, or extract a newer zip over the
+  old folder. Version 0.1.0 cannot update itself yet, so the step from there is yours.
 - **Another folder:** it goes into `%LOCALAPPDATA%\RustMediaPlayer`, or elsewhere with
   `RustMediaPlayer-win-Setup.exe --installto <folder>`.
 - **Uninstall** it like any app, from Windows' Settings › Apps. That removes its file types, your settings and everything else it
@@ -122,7 +124,7 @@ The mouse does the same for images and videos, and the settings change any of it
 
 Dragging moves a zoomed picture, and otherwise the window. Scrolling on the volume always changes the volume.
 
-<img alt="The settings, open over a video: its audio track and subtitles, what each part of the mouse does, how far a jump goes, whether videos loop, and the startup size" src="assets/readme/settings.jpg" width="100%">
+<img alt="The settings, open over a video: its audio track and subtitles, what each part of the mouse does, how far a jump goes, whether videos loop, the startup size, and automatic updates" src="assets/readme/settings.jpg" width="100%">
 
 <details>
 <summary><b>The other settings</b></summary>
@@ -131,6 +133,7 @@ Dragging moves a zoomed picture, and otherwise the window. Scrolling on the volu
 - **Jump:** 5 seconds at first, 3 to 60. The two buttons beside play, the keys and the mouse all use it.
 - **Loop videos:** off at first, so they stop at their end.
 - **Startup size:** as large as the file (at first), the same as last time, maximized, or fullscreen.
+- **Auto-update:** on at first. Off means that RustMedia never uses the network.
 
 A window opens where the last one was closed, on the same screen. It opens in the middle until you have moved one, and when that
 screen is no longer connected. The volume, and whether the sound is off, are remembered too.
@@ -164,15 +167,20 @@ Of the time from a cold start, about 180 ms are Windows loading the graphics car
 
 ## What it reads and writes
 
-RustMedia never changes your files, uses no network, and reports nothing to anyone. It writes two things, and both can be deleted at
-any time:
+RustMedia never changes your files, and reports nothing to anyone. It uses the network only to update itself: at most once a day it
+asks GitHub for the newest version. GitHub sees your IP address then, as with any download, and nothing else about you or your
+computer. With **Auto-update** off, RustMedia uses no network at all.
+
+It writes these things, and all can be deleted at any time:
 
 - your settings, in `%APPDATA%\RustMedia\settings.toml`, once you change one, the volume, or where the window is;
-- mpv's translated graphics code, about 60 KB in `%LOCALAPPDATA%\RustMedia\shaders`, so that later starts are faster.
+- mpv's translated graphics code, about 60 KB in `%LOCALAPPDATA%\RustMedia\shaders`, so that later starts are faster;
+- the newest version (about 50 MB) and when it last looked for one, in the folder `packages` beside the program;
+- what the updater did, in `%LOCALAPPDATA%\velopack`.
 
 The installer also enters its file types into your own part of the registry, under `Software\Classes` and `Software\RustMedia`. The
 portable copy does so only when you press **Choose default apps**.
-Uninstalling removes all of it.
+Uninstalling removes all of it, except that last small log.
 
 ## Build from source
 
@@ -208,8 +216,8 @@ needs `rustmedia.exe` and `libmpv-2.dll` side by side; without the second one, i
 
 ## Status
 
-RustMedia is young: this is version 0.1. A second file opens a second window, it does not update itself, and it does not run on a Mac
-yet. Those come next.
+RustMedia is young: this is version 0.2. A second file opens a second window, and it does not run on a Mac yet. Those
+come next.
 
 Found a bug, or missing something? [Open an issue](https://github.com/LKH819/RustMedia/issues). To change the code yourself, see
 [CONTRIBUTING.md](CONTRIBUTING.md).

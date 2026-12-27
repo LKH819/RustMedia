@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use rustmedia::app::{self, Options};
+use rustmedia::settings::{Settings, Switch};
 
 /// Reads the command line. An unknown option is an error, so a mistyped one is not opened as a file.
 fn options(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Options, String> {
@@ -29,6 +30,10 @@ fn options(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Options, St
 
 fn main() {
     if let Some(code) = rustmedia::platform::installer_step() {
+        rustmedia::platform::end_process(code);
+    }
+    let wanted = || Settings::read(rustmedia::platform::settings_file()).auto_update == Switch::On;
+    if let Some(code) = rustmedia::platform::update_step(wanted) {
         rustmedia::platform::end_process(code);
     }
     rustmedia::platform::join_taskbar_button();

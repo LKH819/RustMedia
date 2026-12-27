@@ -12,8 +12,8 @@ use std::sync::OnceLock;
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, WIN32_ERROR};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx};
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_READ, REG_SZ, RegCloseKey, RegDeleteKeyValueW, RegDeleteTreeW, RegOpenKeyExW, RegQueryInfoKeyW,
-    RegSetKeyValueW,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, REG_SZ, RRF_RT_REG_SZ, RegCloseKey, RegDeleteKeyValueW, RegDeleteTreeW, RegGetValueW,
+    RegOpenKeyExW, RegQueryInfoKeyW, RegSetKeyValueW,
 };
 use windows::Win32::UI::Shell::{
     SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify, SetCurrentProcessExplicitAppUserModelID, ShellExecuteW,
@@ -24,7 +24,7 @@ use windows::core::{HSTRING, w};
 use crate::media::{MediaKind, extensions};
 
 /// Velopack's name for the program, also in `scripts/package.ps1`. Its folder is called so.
-const PACKAGE: &str = "RustMediaPlayer";
+pub(super) const PACKAGE: &str = "RustMediaPlayer";
 /// What the list of default apps calls it.
 const NAME: &str = "RustMedia";
 /// The program's own key: what it can open. `RegisteredApplications` points here.
@@ -37,6 +37,8 @@ const CLASSES: &str = r"Software\Classes";
 pub fn installer_step() -> Option<u8> {
     let step = std::env::args_os().nth(1)?;
     let result = match step.to_str()?.strip_prefix("--veloapp-")? {
+        // (a portable copy is updated too, and is only entered if it was before)
+        "updated" if origin() == Origin::Portable && !is_registered(HKEY_CURRENT_USER) => Ok(()),
         "install" | "updated" => std::env::current_exe().and_then(|program| register(HKEY_CURRENT_USER, &program)),
         "uninstall" => {
             forget_files(super::settings_file(), super::cache_folder());
@@ -153,6 +155,13 @@ fn register(root: HKEY, program: &Path) -> io::Result<()> {
     set(root, REGISTERED, NAME, ABILITIES)
 }
 
+/// Whether this very copy is entered: another one may be, and stays.
+fn is_registered(root: HKEY) -> bool {
+    let command = std::env::current_exe().map(|program| quoted(&program));
+    let entered = get(root, &format!(r"{CLASSES}\{}\shell\open\command", class("jpg")), "");
+    command.is_ok_and(|command| entered.is_some_and(|entered| entered == command))
+}
+
 /// Removes what [`register`] entered, and nothing else. Goes on after an error, and returns the first one.
 fn unregister(root: HKEY) -> io::Result<()> {
     let mut results = vec![remove_value(root, REGISTERED, NAME)];
@@ -214,6 +223,18 @@ fn set(root: HKEY, key: &str, name: &str, value: impl AsRef<std::ffi::OsStr>) ->
     done(unsafe { RegSetKeyValueW(root, &HSTRING::from(key), &HSTRING::from(name), REG_SZ.0, Some(value.as_ptr().cast()), bytes) })
 }
 
+/// A text. `None` if there is none.
+fn get(root: HKEY, key: &str, name: &str) -> Option<OsString> {
+    use std::os::windows::ffi::OsStringExt;
+    // (a command is a path, and those have 32,767 characters at most)
+    let mut text = vec![0u16; 32_800];
+    let mut bytes = size_of_val(text.as_slice()) as u32;
+    let (key, name) = (HSTRING::from(key), HSTRING::from(name));
+    // SAFETY: the buffer is as large as is said, and the texts live through the call.
+    let code = unsafe { RegGetValueW(root, &key, &name, RRF_RT_REG_SZ, None, Some(text.as_mut_ptr().cast()), Some(&mut bytes)) };
+    code.is_ok().then(|| OsString::from_wide(&text[..(bytes as usize / 2).saturating_sub(1)]))
+}
+
 fn remove_value(root: HKEY, key: &str, name: &str) -> io::Result<()> {
     // SAFETY: the texts live through the call.
     gone(unsafe { RegDeleteKeyValueW(root, &HSTRING::from(key), &HSTRING::from(name)) })
@@ -246,7 +267,7 @@ fn remove_if_empty(root: HKEY, key: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::System::Registry::{KEY_ALL_ACCESS, RRF_RT_REG_SZ, RegEnumKeyExW, RegEnumValueW, RegGetValueW, RegLoadAppKeyW};
+    use windows::Win32::System::Registry::{KEY_ALL_ACCESS, RegEnumKeyExW, RegEnumValueW, RegLoadAppKeyW};
     use windows::core::PWSTR;
 
     /// A registry of the test's own, in a file. The person's is never touched.
@@ -267,11 +288,7 @@ mod tests {
         }
 
         fn get(&self, key: &str, name: &str) -> Option<String> {
-            let (mut text, mut bytes) = ([0u16; 1024], 2048);
-            let (key, name) = (HSTRING::from(key), HSTRING::from(name));
-            // SAFETY: the buffer is as large as is said.
-            let code = unsafe { RegGetValueW(self.root, &key, &name, RRF_RT_REG_SZ, None, Some(text.as_mut_ptr().cast()), Some(&mut bytes)) };
-            code.is_ok().then(|| String::from_utf16_lossy(&text[..(bytes as usize / 2).saturating_sub(1)]))
+            super::get(self.root, key, name).map(|text| text.into_string().unwrap())
         }
 
         /// Every key and value there is.
@@ -354,6 +371,16 @@ mod tests {
         // There may be nothing left to remove.
         unregister(hive.root).unwrap();
         assert_eq!(hive.all(), before);
+    }
+
+    #[test]
+    fn a_copy_knows_whether_it_is_entered() {
+        let hive = Hive::new();
+        assert!(!is_registered(hive.root));
+        register(hive.root, Path::new(r"C:\another copy\rustmedia.exe")).unwrap();
+        assert!(!is_registered(hive.root));
+        register(hive.root, &std::env::current_exe().unwrap()).unwrap();
+        assert!(is_registered(hive.root));
     }
 
     #[test]

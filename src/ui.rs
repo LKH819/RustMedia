@@ -613,7 +613,7 @@ mod tests {
         let track = |id, title: &str, selected| Track { id, title: title.into(), selected };
         let video = PlayerState { audio: vec![track(1, "Japanese", true), track(2, "French", false)], subtitles: vec![track(7, "English", true)], ..PlayerState::default() };
         // (so that Off is only in the subtitles' list)
-        let settings = Settings { repeat: crate::settings::Repeat::On, ..Settings::default() };
+        let settings = Settings { repeat: crate::settings::Switch::On, ..Settings::default() };
         let open = |video| UiModel { settings: Some((settings, None)), ..model(video) };
         for (list, choice, action) in [
             ("Japanese", "French", Action::SelectAudio(2)),
@@ -676,7 +676,7 @@ mod tests {
         let open = |settings| UiModel { settings: Some((settings, None)), ..model(None) };
         let now = Settings { double_click: Press::Mute, ..Settings::default() };
         let (names, _) = run(&ctx, &open(now), Vec::new());
-        for name in ["Click", "Double-click", "Middle-click", "Scroll", "Ctrl + scroll", "Side buttons", "Mute", "Jump", "5 seconds", "Loop videos", "Off", "Startup size", "Fit the file"] {
+        for name in ["Click", "Double-click", "Middle-click", "Scroll", "Ctrl + scroll", "Side buttons", "Mute", "Jump", "5 seconds", "Loop videos", "Off", "Startup size", "Fit the file", "Auto-update", "On"] {
             assert!(names.iter().any(|(other, _)| other == name), "no {name}: {names:?}");
         }
         // Its list opens, and a choice in it is the new setting.

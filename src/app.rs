@@ -20,7 +20,7 @@ use crate::image::Picture;
 use crate::media::MediaKind;
 use crate::overlay::Overlay;
 use crate::session::{Layer, SHOW_ANYWAY, Session, Shown};
-use crate::settings::{Last, LastWindow, Notches, Place, Repeat, Startup, Store};
+use crate::settings::{Last, LastWindow, Notches, Place, Startup, Store, Switch};
 use crate::timings::{self, mark};
 use crate::ui::{AutoHide, TITLE_HEIGHT, UiModel};
 use crate::video::Player;
@@ -75,6 +75,7 @@ enum Wake {
 
 /// Opens the window and runs until it is closed.
 pub fn run(options: Options) -> Result<(), String> {
+    crate::platform::note_open_window();
     let prepared = gpu::prepare();
     let event_loop = EventLoop::<Wake>::with_user_event().build().map_err(|e| e.to_string())?;
     let mut app = App::new(options, event_loop.create_proxy(), prepared);
@@ -314,7 +315,7 @@ impl App {
         if let Some(sound) = last.sound {
             session.set_sound(sound);
         }
-        session.set_repeat(self.settings.get().repeat == Repeat::On);
+        session.set_repeat(self.settings.get().repeat == Switch::On);
         if self.options.mute {
             session.mute();
         }
@@ -640,7 +641,7 @@ impl App {
             Action::ChooseDefaultApps => crate::platform::choose_default_apps(),
             Action::ChangeSettings(settings) => {
                 self.settings.set(settings);
-                session.set_repeat(settings.repeat == Repeat::On);
+                session.set_repeat(settings.repeat == Switch::On);
                 window.request_redraw();
             }
             Action::Back if window.fullscreen().is_none() => event_loop.exit(),
@@ -904,7 +905,7 @@ impl ApplicationHandler<Wake> for App {
                 // (they were read late, or another window changed them)
                 if self.settings.update() {
                     if let Some(session) = &mut self.session {
-                        session.set_repeat(self.settings.get().repeat == Repeat::On);
+                        session.set_repeat(self.settings.get().repeat == Switch::On);
                     }
                     if self.settings_open || self.opacity > 0.0 {
                         self.redraw();
@@ -996,6 +997,9 @@ impl ApplicationHandler<Wake> for App {
             window.set_visible(false);
         }
         crate::platform::end_process_after(LAST_MOMENT);
+        if self.settings.get().auto_update == Switch::On {
+            crate::platform::after_closing();
+        }
         if let Some(player) = self.session.as_mut().and_then(Session::player) {
             self.pace.print(player);
         }

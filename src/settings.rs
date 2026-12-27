@@ -169,25 +169,25 @@ impl Choice for Jump {
     }
 }
 
-/// Whether a video starts again when it ends.
+/// Something that is on or off.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Repeat {
+pub enum Switch {
     Off,
     On,
 }
 
-impl Choice for Repeat {
+impl Choice for Switch {
     fn key(self) -> &'static str {
         match self {
-            Repeat::Off => "off",
-            Repeat::On => "on",
+            Switch::Off => "off",
+            Switch::On => "on",
         }
     }
 
     fn label(self) -> &'static str {
         match self {
-            Repeat::Off => "Off",
-            Repeat::On => "On",
+            Switch::Off => "Off",
+            Switch::On => "On",
         }
     }
 }
@@ -311,8 +311,11 @@ pub struct Settings {
     pub ctrl_scroll: Turn,
     pub side_buttons: Turn,
     pub jump: Jump,
-    pub repeat: Repeat,
+    /// Whether a video starts again when it ends.
+    pub repeat: Switch,
     pub startup: Startup,
+    /// Whether newer versions are installed by themselves.
+    pub auto_update: Switch,
 }
 
 impl Default for Settings {
@@ -325,8 +328,9 @@ impl Default for Settings {
             ctrl_scroll: Turn::Zoom,
             side_buttons: Turn::Files,
             jump: FIVE_SECONDS,
-            repeat: Repeat::Off,
+            repeat: Switch::Off,
             startup: Startup::File,
+            auto_update: Switch::On,
         }
     }
 }
@@ -351,7 +355,7 @@ const JUMP: &[Jump] = &[
     Jump(30, "30", "30 seconds"),
     Jump(60, "60", "60 seconds"),
 ];
-const REPEAT: &[Repeat] = &[Repeat::Off, Repeat::On];
+const SWITCH: &[Switch] = &[Switch::Off, Switch::On];
 const STARTUP: &[Startup] = &[Startup::File, Startup::Last, Startup::Maximized, Startup::Fullscreen];
 
 /// The file's lines, as names with what they are set to.
@@ -372,8 +376,14 @@ impl Settings {
         visitor.setting("ctrl_scroll", "Ctrl + scroll", WHEEL, &mut self.ctrl_scroll);
         visitor.setting("side_buttons", "Side buttons", SIDE, &mut self.side_buttons);
         visitor.setting("jump_seconds", "Jump", JUMP, &mut self.jump);
-        visitor.setting("loop_videos", "Loop videos", REPEAT, &mut self.repeat);
+        visitor.setting("loop_videos", "Loop videos", SWITCH, &mut self.repeat);
         visitor.setting("startup_size", "Startup size", STARTUP, &mut self.startup);
+        visitor.setting("auto_update", "Auto-update", SWITCH, &mut self.auto_update);
+    }
+
+    /// What is in the file now, for a process that has no window to wait for a [`Store`].
+    pub fn read(path: Option<PathBuf>) -> Settings {
+        path.map_or_else(Settings::default, |path| Kept::read(&path).settings)
     }
 
     /// From the file's text. What is missing or not understood has its default.
@@ -584,8 +594,9 @@ mod tests {
         ctrl_scroll: Turn::Jump,
         side_buttons: Turn::Jump,
         jump: JUMP[4],
-        repeat: Repeat::On,
+        repeat: Switch::On,
         startup: Startup::Last,
+        auto_update: Switch::Off,
     };
     const LAST: LastWindow = LastWindow { size: (960, 600), maximized: true };
 
