@@ -1,0 +1,35 @@
+name: Bug report
+description: Something does not work as it should
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you did, what happened, and what you expected instead.
+    validations:
+      required: true
+  - type: input
+    id: file
+    attributes:
+      label: Kind of file
+      description: Its format, and its size if it matters. For example, a 4K HEVC video in an MKV.
+  - type: input
+    id: version
+    attributes:
+      label: Version of RustMedia
+      description: The number of the release you downloaded, or the commit you built.
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Windows version and graphics card
+      placeholder: Windows 11 25H2, GeForce RTX 4070
+    validations:
+      required: true
+  - type: textarea
+    id: more
+    attributes:
+      label: Anything else
+      description: A screenshot, or what `rustmedia.exe --timings <file>` prints when opening is slow.

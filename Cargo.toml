@@ -3,7 +3,9 @@ name = "rustmedia"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.96"
-description = "A small, fast image and video player"
+description = "A small, fast viewer for images and videos on Windows"
+license = "MIT"
+repository = "https://github.com/LKH819/RustMedia"
 publish = false
 
 [lib]

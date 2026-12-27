@@ -4,6 +4,8 @@ $ErrorActionPreference = 'Stop'
 $root = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 New-Item -ItemType Directory -Force $To | Out-Null
 Copy-Item (Join-Path $root 'licences\*.txt') $To
+# (its own, beside those of the others)
+Copy-Item (Join-Path $root 'LICENSE') (Join-Path $To 'rustmedia.txt')
 
 Push-Location $root
 try {
