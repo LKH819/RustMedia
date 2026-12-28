@@ -1,18 +1,27 @@
 //! Shared by the tests that need a window.
 #![allow(dead_code)]
 
-use rustmedia::gpu::d3d11::{D3d11Gpu, Kit};
+#[cfg(target_os = "macos")]
+pub use rustmedia::gpu::opengl::OpenGlGpu as Device;
+
+#[cfg(windows)]
+pub use rustmedia::gpu::d3d11::D3d11Gpu as Device;
+#[cfg(windows)]
 use windows::Win32::Foundation::HWND;
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP};
+#[cfg(windows)]
 use windows::core::w;
 
 /// A window that is never shown.
+#[cfg(windows)]
 pub struct HiddenWindow {
     hwnd: HWND,
     pub w: u32,
     pub h: u32,
 }
 
+#[cfg(windows)]
 impl HiddenWindow {
     pub fn new(w: u32, h: u32) -> HiddenWindow {
         // SAFETY: "Static" is a window class every process has; no pointer outlives the call.
@@ -20,15 +29,34 @@ impl HiddenWindow {
         HiddenWindow { hwnd: hwnd.unwrap(), w, h }
     }
 
-    pub fn gpu(&self) -> D3d11Gpu {
-        D3d11Gpu::new(Kit::new().unwrap(), self.hwnd.0 as isize, self.w, self.h).unwrap()
+    pub fn gpu(&self) -> Device {
+        Device::new(rustmedia::gpu::d3d11::Kit::new().unwrap(), self.hwnd.0 as isize, self.w, self.h).unwrap()
     }
 }
 
+#[cfg(windows)]
 impl Drop for HiddenWindow {
     fn drop(&mut self) {
         // SAFETY: the window was made by this thread.
         let _ = unsafe { DestroyWindow(self.hwnd) };
+    }
+}
+
+/// Stands for a window: on a Mac only the main thread can make one, and tests run on others. The drawing is the same.
+#[cfg(target_os = "macos")]
+pub struct HiddenWindow {
+    pub w: u32,
+    pub h: u32,
+}
+
+#[cfg(target_os = "macos")]
+impl HiddenWindow {
+    pub fn new(w: u32, h: u32) -> HiddenWindow {
+        HiddenWindow { w, h }
+    }
+
+    pub fn gpu(&self) -> Device {
+        Device::without_window(rustmedia::gpu::opengl::Kit::new().unwrap(), self.w, self.h).unwrap()
     }
 }
 

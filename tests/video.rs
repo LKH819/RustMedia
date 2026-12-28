@@ -1,4 +1,4 @@
-//! mpv through [`Player`], silent. Needs scripts/fetch-mpv.ps1 to have run.
+//! mpv through [`Player`], silent. Needs scripts/fetch-mpv.ps1 or .sh to have run.
 
 mod common;
 
@@ -232,7 +232,7 @@ fn a_video_goes_on_after_the_graphics_device_was_replaced() {
     let mut gpu = window.gpu();
     let mut player = Player::load_for_tests(false, Arc::new(|| {}));
     player.send(Command::Open(media("clip.mp4")));
-    let draw_until = |gpu: &mut rustmedia::gpu::d3d11::D3d11Gpu, player: &mut Player, what: &str, done: &dyn Fn(&PlayerState) -> bool| {
+    let draw_until = |gpu: &mut common::Device, player: &mut Player, what: &str, done: &dyn Fn(&PlayerState) -> bool| {
         let start = Instant::now();
         let white = gpu.create_texture(1, 1, &[255; 4], false).unwrap();
         while !done(&player.state()) {

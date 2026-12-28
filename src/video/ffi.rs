@@ -1,6 +1,6 @@
 //! mpv's C interface, loaded while running, and the only code that touches its pointers.
 //!
-//! The declarations follow `mpv/client.h`, `render.h` and `render_d3d11.h`, client API version 2.
+//! The declarations follow `mpv/client.h`, `render.h`, `render_d3d11.h` and `render_gl.h`, client API version 2.
 
 use std::ffi::{CStr, CString, c_char, c_double, c_int, c_ulong, c_void};
 use std::path::Path;
@@ -386,9 +386,9 @@ impl Mpv {
 }
 
 const RENDER_PARAM_API_TYPE: c_int = 1;
+#[cfg(target_os = "macos")]
+const RENDER_PARAM_FLIP_Y: c_int = 4;
 const RENDER_PARAM_BLOCK_FOR_TARGET_TIME: c_int = 12;
-const RENDER_PARAM_D3D11_INIT_PARAMS: c_int = 21;
-const RENDER_PARAM_D3D11_FBO: c_int = 22;
 const RENDER_UPDATE_FRAME: u64 = 1;
 
 #[repr(C)]
@@ -402,10 +402,66 @@ struct RawParam {
     data: *mut c_void,
 }
 
-/// Both of render_d3d11.h's structures: one pointer, the device or the texture.
-#[repr(C)]
-struct RawD3d11 {
-    object: *mut c_void,
+/// How mpv draws on Direct3D 11.
+#[cfg(windows)]
+mod system {
+    use super::*;
+
+    pub const API: &CStr = c"d3d11";
+    pub const PARAM_INIT: c_int = 21;
+    pub const PARAM_TARGET: c_int = 22;
+
+    /// Both of render_d3d11.h's structures: one pointer, the device or the texture.
+    #[repr(C)]
+    pub struct Raw {
+        object: *mut c_void,
+    }
+
+    pub fn init(target: &VideoTarget) -> Raw {
+        let VideoTarget::D3d11 { device, .. } = *target;
+        Raw { object: device }
+    }
+
+    pub fn surface(target: &VideoTarget) -> Raw {
+        let VideoTarget::D3d11 { texture, .. } = *target;
+        Raw { object: texture }
+    }
+}
+
+/// How mpv draws on OpenGL.
+#[cfg(target_os = "macos")]
+mod system {
+    use super::*;
+
+    pub const API: &CStr = c"opengl";
+    pub const PARAM_INIT: c_int = 2;
+    pub const PARAM_TARGET: c_int = 3;
+
+    /// `mpv_opengl_init_params`: how mpv finds OpenGL's functions.
+    #[repr(C)]
+    pub struct RawInit {
+        address: unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void,
+        context: *mut c_void,
+    }
+
+    /// `mpv_opengl_fbo`.
+    #[repr(C)]
+    pub struct RawSurface {
+        framebuffer: c_int,
+        width: c_int,
+        height: c_int,
+        /// 0: mpv finds out by itself.
+        format: c_int,
+    }
+
+    pub fn init(_: &VideoTarget) -> RawInit {
+        RawInit { address: crate::gpu::opengl::address, context: ptr::null_mut() }
+    }
+
+    pub fn surface(target: &VideoTarget) -> RawSurface {
+        let VideoTarget::OpenGl { framebuffer, size: (width, height) } = *target;
+        RawSurface { framebuffer, width, height, format: 0 }
+    }
 }
 
 /// The end of a parameter list.
@@ -436,16 +492,15 @@ impl RenderContext {
     /// Prepares mpv to draw on the target's device. Needed before the first file is opened. `wake` is called when there is
     /// a new frame.
     pub fn new(mpv: Mpv, target: &VideoTarget, wake: Arc<dyn Fn() + Send + Sync>) -> Result<RenderContext, String> {
-        let VideoTarget::D3d11 { device, .. } = *target;
         let on_update_data = Box::new(OnUpdate { pending: AtomicBool::new(false), wake });
-        let mut init = RawD3d11 { object: device };
+        let mut init = system::init(target);
         let mut params = [
-            RawParam { kind: RENDER_PARAM_API_TYPE, data: c"d3d11".as_ptr().cast_mut().cast() },
-            RawParam { kind: RENDER_PARAM_D3D11_INIT_PARAMS, data: (&raw mut init).cast() },
+            RawParam { kind: RENDER_PARAM_API_TYPE, data: system::API.as_ptr().cast_mut().cast() },
+            RawParam { kind: system::PARAM_INIT, data: (&raw mut init).cast() },
             LAST_PARAM,
         ];
         let mut raw = ptr::null_mut();
-        // SAFETY: the parameters outlive the call, and mpv keeps its own reference to the device.
+        // SAFETY: the parameters outlive the call. mpv keeps its own reference to a Direct3D device, and an OpenGL context is current.
         unsafe {
             mpv.check((mpv.functions.render_context_create)(&mut raw, mpv.handle, params.as_mut_ptr()))
                 .map_err(|e| format!("the video engine cannot draw here: {e}"))?;
@@ -465,11 +520,15 @@ impl RenderContext {
     /// Draws the newest frame over the whole target. Does not wait for the frame's time: `video-timing-offset` is 0, so mpv
     /// announces a frame when it is due.
     pub fn render(&self, target: &VideoTarget) -> Result<(), String> {
-        let VideoTarget::D3d11 { texture, .. } = *target;
-        let mut surface = RawD3d11 { object: texture };
+        let mut surface = system::surface(target);
         let mut block: c_int = 0;
+        // (OpenGL counts a frame's rows from the bottom)
+        #[cfg(target_os = "macos")]
+        let mut flip: c_int = 1;
         let mut params = [
-            RawParam { kind: RENDER_PARAM_D3D11_FBO, data: (&raw mut surface).cast() },
+            RawParam { kind: system::PARAM_TARGET, data: (&raw mut surface).cast() },
+            #[cfg(target_os = "macos")]
+            RawParam { kind: RENDER_PARAM_FLIP_Y, data: (&raw mut flip).cast() },
             RawParam { kind: RENDER_PARAM_BLOCK_FOR_TARGET_TIME, data: (&raw mut block).cast() },
             LAST_PARAM,
         ];

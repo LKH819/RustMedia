@@ -17,7 +17,7 @@ use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Window, WindowId};
 use crate::actions::{Action, VOLUME_STEP};
 use crate::gpu::{self, Gpu, GpuError, Prepared, TextureId, Vertex};
 use crate::image::Picture;
-use crate::keys::{Caught, caught};
+use crate::keys::{Caught, caught, main_and_system};
 use crate::media::MediaKind;
 use crate::overlay::Overlay;
 use crate::session::{Layer, SHOW_ANYWAY, Session, Shown};
@@ -72,13 +72,24 @@ enum Wake {
     Redraw,
     /// The settings were read or saved.
     Settings,
+    /// Finder or the menu bar asked for something.
+    #[cfg(target_os = "macos")]
+    Asked,
 }
 
 /// Opens the window and runs until it is closed.
 pub fn run(options: Options) -> Result<(), String> {
     crate::platform::note_open_window();
     let prepared = gpu::prepare();
-    let event_loop = EventLoop::<Wake>::with_user_event().build().map_err(|e| e.to_string())?;
+    let mut builder = EventLoop::<Wake>::with_user_event();
+    #[cfg(target_os = "macos")]
+    winit::platform::macos::EventLoopBuilderExtMacOS::with_default_menu(&mut builder, false);
+    let event_loop = builder.build().map_err(|e| e.to_string())?;
+    #[cfg(target_os = "macos")]
+    {
+        let proxy = event_loop.create_proxy();
+        crate::platform::connect(move || _ = proxy.send_event(Wake::Asked));
+    }
     let mut app = App::new(options, event_loop.create_proxy(), prepared);
     event_loop.run_app(&mut app).map_err(|e| e.to_string())?;
     app.failed.map_or(Ok(()), Err)
@@ -296,6 +307,14 @@ impl App {
 
     /// Starts opening the file, then makes the window: neither has to wait for the other.
     fn start(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        {
+            crate::platform::make_menu();
+            // (a file that the program was started for comes this way, and not on the command line)
+            if let Some(crate::platform::Request::Open(file)) = crate::platform::asked() {
+                self.options.file = Some(file);
+            }
+        }
         let proxy = self.proxy.clone();
         let wake = Arc::new(move || {
             let _ = proxy.send_event(Wake::Update);
@@ -347,6 +366,16 @@ impl App {
             // (the icon that the program has in Explorer, see build.rs)
             let icon = winit::window::Icon::from_resource(1, None).ok();
             attributes = attributes.with_undecorated_shadow(true).with_window_icon(icon);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            use winit::platform::macos::WindowAttributesExtMacOS;
+            // It looks the same as without a frame, and macOS does the rest: the edges can be dragged, and it can be asked whether
+            // it is maximized without changing it.
+            attributes = attributes.with_decorations(true).with_fullsize_content_view(true);
+            attributes = attributes.with_titlebar_transparent(true).with_title_hidden(true).with_titlebar_buttons_hidden(true);
+            // In fullscreen macOS would lay its own title bar over this one's buttons when the mouse comes near.
+            attributes = attributes.with_borderless_game(true);
         }
         let window = event_loop.create_window(attributes).map_err(|e| e.to_string())?;
         mark("window");
@@ -681,6 +710,9 @@ impl App {
 
     /// The edge or corner of the window at a place, if it can be dragged there.
     fn edge_at(&self, at: PhysicalPosition<f64>) -> Option<ResizeDirection> {
+        if cfg!(target_os = "macos") {
+            return None; // (macOS drags them)
+        }
         let window = self.window.as_ref().filter(|window| window.fullscreen().is_none() && !window.is_maximized())?;
         let (size, edge) = (window.inner_size(), EDGE * window.scale_factor());
         let (w, h) = (f64::from(size.width), f64::from(size.height));
@@ -847,6 +879,11 @@ impl App {
             window.request_redraw();
             return;
         }
+        // (the fingers have let go: a flick shows the next file or two, and not the whole folder)
+        #[cfg(target_os = "macos")]
+        if crate::platform::scroll_coasts() {
+            return;
+        }
         let on_volume = |overlay: &Overlay| self.opacity > 0.0 && at.is_some_and(|(x, y)| overlay.is_volume_at(x, y));
         if self.overlay.as_ref().is_some_and(on_volume) {
             // (who turns it up wants to hear something)
@@ -856,13 +893,37 @@ impl App {
             return self.by_mouse(event_loop, Action::VolumeBy(f64::from(steps) * VOLUME_STEP));
         }
         let settings = self.settings.get();
-        let turn = if self.modifiers.control_key() { settings.ctrl_scroll } else { settings.scroll };
+        let turn = if main_and_system(self.modifiers).0 { settings.ctrl_scroll } else { settings.scroll };
         let Some(action) = turn.wheel(steps, at, &mut self.mouse.notches) else { return };
         // (each file is seen before the next one, however fast the wheel turns)
         if matches!(action, Action::Next | Action::Previous) && session.opening_since().is_some() {
             return;
         }
         self.by_mouse(event_loop, action);
+    }
+
+    /// Does what Finder and the menu bar asked for.
+    #[cfg(target_os = "macos")]
+    fn take_requests(&mut self, event_loop: &ActiveEventLoop) {
+        use crate::platform::Request;
+        // (before there is a window they wait: the start takes the first)
+        while self.window.is_some()
+            && let Some(request) = crate::platform::asked()
+        {
+            match request {
+                Request::Open(file) => {
+                    if let Some(session) = &mut self.session {
+                        session.open(&file, Instant::now());
+                    }
+                    if let Some(window) = &self.window {
+                        window.set_minimized(false);
+                        window.focus_window();
+                    }
+                    self.update();
+                }
+                Request::Do(action) => self.act(event_loop, action),
+            }
+        }
     }
 
     /// Does what the controls asked for while they were drawn, and stops the app when something it cannot do without failed.
@@ -924,6 +985,8 @@ impl ApplicationHandler<Wake> for App {
         match wake {
             Wake::Update => self.update(),
             Wake::Redraw => self.redraw(),
+            #[cfg(target_os = "macos")]
+            Wake::Asked => self.take_requests(event_loop),
             Wake::Settings => {
                 // (they were read late, or another window changed them)
                 if self.settings.update() {
@@ -992,6 +1055,14 @@ impl ApplicationHandler<Wake> for App {
             WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => self.mouse_button(event_loop, state),
             WindowEvent::MouseInput { state: ElementState::Pressed, button, .. } => self.other_button(event_loop, button),
             WindowEvent::MouseWheel { delta, .. } => self.wheel(event_loop, delta),
+            // (only a Mac's touchpad says so)
+            WindowEvent::PinchGesture { delta, .. } => {
+                let on_control = self.settings_open || self.overlay.as_ref().is_some_and(Overlay::menu_open);
+                if delta.is_finite() && delta != 0.0 && !on_control {
+                    let at = self.mouse.at.map(|at| (at.x as f32, at.y as f32));
+                    self.by_mouse(event_loop, Action::Zoom { steps: crate::view::steps_for(delta as f32), at });
+                }
+            }
             WindowEvent::DroppedFile(path) => {
                 if let Some(session) = &mut self.session {
                     session.open(&path, Instant::now());

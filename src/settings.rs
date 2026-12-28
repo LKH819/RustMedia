@@ -442,7 +442,8 @@ impl Settings {
                 visitor.setting("double_click", "Double-click", PRESS, &mut self.double_click);
                 visitor.setting("middle_click", "Middle-click", PRESS, &mut self.middle_click);
                 visitor.setting("scroll", "Scroll", WHEEL, &mut self.scroll);
-                visitor.setting("ctrl_scroll", "Ctrl + scroll", WHEEL, &mut self.ctrl_scroll);
+                let name = if cfg!(target_os = "macos") { "Cmd + scroll" } else { "Ctrl + scroll" };
+                visitor.setting("ctrl_scroll", name, WHEEL, &mut self.ctrl_scroll);
                 visitor.setting("side_buttons", "Side buttons", SIDE, &mut self.side_buttons);
             }
             Category::Keys => {
@@ -452,7 +453,10 @@ impl Settings {
             }
             Category::General => {
                 visitor.setting("startup_size", "Startup size", STARTUP, &mut self.startup);
-                visitor.setting("auto_update", "Auto-update", SWITCH, &mut self.auto_update);
+                // (the Mac version does not update itself)
+                if cfg!(windows) {
+                    visitor.setting("auto_update", "Auto-update", SWITCH, &mut self.auto_update);
+                }
             }
         }
     }
@@ -676,7 +680,8 @@ mod tests {
         jump: JUMP[4],
         repeat: Switch::On,
         startup: Startup::Last,
-        auto_update: Switch::Off,
+        // (only what the file keeps can come back from it)
+        auto_update: if cfg!(windows) { Switch::Off } else { Switch::On },
     };
     const LAST: LastWindow = LastWindow { size: (960, 600), maximized: true };
 
@@ -708,11 +713,11 @@ mod tests {
 
     #[test]
     fn an_older_or_edited_file_keeps_what_it_says_about_keys() {
-        let settings = Settings::parse("click = \"nothing\"\nkey_mute = \"Ctrl+Shift+M\" # mine\nkey_play = 'none'\nkey_fit = \"Hash\"\nkey_slower = \"banana\"\n");
+        let settings = Settings::parse(&format!("click = \"nothing\"\nkey_mute = \"{}+Shift+M\" # mine\nkey_play = 'none'\nkey_fit = \"Hash\"\nkey_slower = \"banana\"\n", keys::MAIN));
         let mut wanted = Settings { click: Press::Nothing, ..Settings::default() };
         for (at, shortcut) in SHORTCUTS.iter().enumerate() {
             match shortcut.key {
-                "key_mute" => wanted.keys.0[at] = keys::parse("Ctrl+Shift+M").unwrap(),
+                "key_mute" => wanted.keys.0[at] = keys::parse(&format!("{}+Shift+M", keys::MAIN)).unwrap(),
                 "key_play" => wanted.keys.0[at] = None,
                 "key_fit" => wanted.keys.0[at] = keys::parse("Hash").unwrap(),
                 _ => {}

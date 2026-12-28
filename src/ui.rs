@@ -749,12 +749,13 @@ mod tests {
         let (names, _) = run(&ctx, &model(None), Vec::new());
         assert_eq!(run(&ctx, &model(None), click(&names, "Settings")).1, [Action::ToggleSettings]);
         let now = Settings { double_click: Press::Mute, repeat: Switch::On, ..Settings::default() };
-        let mouse = ["Click", "Double-click", "Middle-click", "Scroll", "Ctrl + scroll", "Side buttons", "Mute"];
+        let mouse = ["Click", "Double-click", "Middle-click", "Scroll", if cfg!(target_os = "macos") { "Cmd + scroll" } else { "Ctrl + scroll" }, "Side buttons", "Mute"];
+        let general: &[&str] = if cfg!(windows) { &["Startup size", "Fit the file", "Auto-update", "On"] } else { &["Startup size", "Fit the file"] };
         let tabs: [(Category, &[&str]); 4] = [
             (Category::Playback, &["Jump", "5 seconds", "Loop videos", "On"]),
             (Category::Mouse, &mouse),
             (Category::Keys, &["Photos and videos", "Rotate left: Shift + R", "Photos", "Zoom in: Up", "Videos", "Play or pause: Space"]),
-            (Category::General, &["Startup size", "Fit the file", "Auto-update", "On"]),
+            (Category::General, general),
         ];
         for (category, wanted) in tabs {
             let ctx = Context::default();
