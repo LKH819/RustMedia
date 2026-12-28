@@ -690,9 +690,14 @@ mod tests {
     #[test]
     fn an_image_only_mpv_can_read_is_shown_without_controls() {
         let (mut session, dir) = session(&[]);
-        let ppm = [b"P6 64 48 255\n".to_vec(), vec![200; 64 * 48 * 3]].concat();
-        std::fs::write(dir.path().join("strange.ppm"), ppm).unwrap();
-        session.open(&dir.path().join("strange.ppm"), Instant::now());
+        // (a Mac reads the first kind by itself, so there it is a Sun raster file)
+        let (name, head) = if cfg!(target_os = "macos") {
+            ("strange.ras", [0x59A6_6A95u32, 64, 48, 24, 64 * 48 * 3, 1, 0, 0].map(u32::to_be_bytes).concat())
+        } else {
+            ("strange.ppm", b"P6 64 48 255\n".to_vec())
+        };
+        std::fs::write(dir.path().join(name), [head, vec![200; 64 * 48 * 3]].concat()).unwrap();
+        session.open(&dir.path().join(name), Instant::now());
         wait_for(&mut session, "mpv's picture", |s| matches!(s.shown, Shown::Video { still: true }) && s.opening.is_none());
         assert_eq!(session.kind(), MediaKind::Image);
         assert!(session.player_state().is_none());

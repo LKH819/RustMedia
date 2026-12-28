@@ -1,0 +1,16 @@
+mpv, in Contents/Frameworks/libmpv.2.dylib
+
+RustMedia plays videos with libmpv. It is a separate file that RustMedia loads when it needs it, and you may replace it with another
+build of the same name (then sign the app again: codesign --force --deep --sign - RustMedia.app).
+
+  mpv        https://github.com/mpv-player/mpv, version 0.42
+  Built by   https://github.com/mpvkit/MPVKit, release 1.1.1, without its GPL parts and with the changes in its folder
+             Sources/BuildScripts/patch/libmpv
+  FFmpeg     https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz, unchanged
+
+scripts/fetch-mpv.sh in https://github.com/LKH819/RustMedia makes this very file from them, and has every setting that was used.
+
+mpv, FFmpeg, libplacebo, libbluray and FriBidi are under the GNU Lesser General Public License, version 2.1 or later (LGPL-2.1.txt).
+mpv and FFmpeg were built without their GPL parts. mpv-copyright.txt is what mpv itself says about its licences.
+
+The other libraries in the file are each under a licence of their own, in libraries-in-mpv.txt.

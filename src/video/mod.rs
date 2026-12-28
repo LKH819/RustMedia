@@ -19,6 +19,8 @@ use crate::{platform, timings};
 
 /// mpv's file name on this system.
 const LIBRARY: &str = if cfg!(windows) { "libmpv-2.dll" } else { "libmpv.2.dylib" };
+/// Where the scripts put it.
+const VENDORED: &str = if cfg!(windows) { "vendor/mpv/windows-x64" } else { "vendor/mpv/macos-arm64" };
 
 /// Something for mpv to do.
 #[derive(Clone, Debug, PartialEq)]
@@ -260,16 +262,19 @@ impl Drop for Player {
     }
 }
 
-/// Finds mpv: where `RUSTMEDIA_MPV` says, beside the program, or, while developing, where scripts/fetch-mpv.ps1 puts it.
+/// Finds mpv: where `RUSTMEDIA_MPV` says, beside the program, or, while developing, where scripts/fetch-mpv.ps1 or .sh puts it.
 /// Only full paths are tried, so a library of the same name elsewhere is never picked up.
 fn library() -> Result<PathBuf, String> {
     if let Some(path) = std::env::var_os("RUSTMEDIA_MPV") {
         let path = std::path::absolute(path).map_err(|e| e.to_string())?;
         return if path.is_file() { Ok(path) } else { Err(format!("the video engine is missing: {}", path.display())) };
     }
-    let beside = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join(LIBRARY)));
-    let vendored = cfg!(debug_assertions).then(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("vendor/mpv/windows-x64").join(LIBRARY));
-    let found = beside.into_iter().chain(vendored).find(|path| path.is_file());
+    let folder = std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.to_owned()));
+    // (a Mac app has a folder of its own for libraries, beside the program's)
+    let in_app = folder.as_ref().filter(|_| cfg!(target_os = "macos")).and_then(|folder| Some(folder.parent()?.join("Frameworks").join(LIBRARY)));
+    let beside = folder.map(|folder| folder.join(LIBRARY));
+    let vendored = cfg!(debug_assertions).then(|| Path::new(env!("CARGO_MANIFEST_DIR")).join(VENDORED).join(LIBRARY));
+    let found = beside.into_iter().chain(in_app).chain(vendored).find(|path| path.is_file());
     found.ok_or_else(|| format!("the video engine is missing: {LIBRARY} should be beside the program"))
 }
 

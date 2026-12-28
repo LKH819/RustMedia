@@ -71,6 +71,8 @@
 
 If Windows says "Windows protected your PC", click **More info**, then **Run anyway**: the installer is not code-signed yet.
 
+**On a Mac** (Apple silicon, macOS 13 or later) there is no download yet: [build it](#build-from-source), which takes a few minutes.
+
 **To open files with a double-click**, press **Choose default apps** in RustMedia's empty window or in its settings. Only you can
 choose that, on Windows' own page.
 
@@ -92,6 +94,21 @@ choose that, on Windows' own page.
   the folder.
 
 </details>
+
+## On a Mac
+
+The same program, with a Mac's habits:
+
+- <kbd>Cmd</kbd> takes the place of <kbd>Ctrl</kbd>: <kbd>Cmd</kbd> + <kbd>,</kbd> for the settings, <kbd>Cmd</kbd> + scroll to
+  zoom. <kbd>Cmd</kbd> + <kbd>W</kbd> and <kbd>Cmd</kbd> + <kbd>Q</kbd> close it.
+- Pinching on the touchpad zooms.
+- There is one window. A file opened from Finder replaces the one that is shown.
+- HEIC, AVIF, camera RAW and everything else that Preview opens are read by macOS.
+- To make it the default, select a file in Finder, press <kbd>Cmd</kbd> + <kbd>I</kbd>, choose RustMedia under **Open with**, and
+  press **Change All**.
+- It does not update itself, and never uses the network.
+- It is not signed by Apple. A copy that came from the internet has to be allowed once, in System Settings › Privacy & Security.
+- It keeps your settings in `~/Library/Application Support/RustMedia` and mpv's graphics code in `~/Library/Caches/RustMedia`.
 
 ## Keys and mouse
 
@@ -168,6 +185,9 @@ Of the time from a cold start, about 180 ms are Windows loading the graphics car
 
 `rustmedia.exe --timings <file>` prints how long each step of opening took on your own PC.
 
+On a MacBook Pro with M1 Max, macOS 27, with [`scripts/bench.sh`](scripts/bench.sh) and files of the same kinds, in the table's order:
+237, 88, 9, 178, 50 and 365 ms.
+
 </details>
 
 ## What it reads and writes
@@ -200,6 +220,17 @@ powershell -ExecutionPolicy Bypass -File scripts\build.ps1
 This downloads the pinned mpv library (checked by its hash), builds the program, and puts both in `target\release`. The program only
 needs `rustmedia.exe` and `libmpv-2.dll` side by side; without the second one, images still work.
 
+On a Mac with Apple silicon you need Rust and Xcode's command line tools (`xcode-select --install`):
+
+```bash
+git clone https://github.com/LKH819/RustMedia
+cd RustMedia
+scripts/package.sh
+```
+
+This downloads the pinned parts of mpv and FFmpeg's source (all checked by their hashes), builds them and the program, and leaves a
+disk image in `dist`. Open it and drag RustMedia into Applications.
+
 <details>
 <summary><b>The installer, the tests, and where things are</b></summary>
 
@@ -214,16 +245,16 @@ needs `rustmedia.exe` and `libmpv-2.dll` side by side; without the second one, i
 | `src/keys.rs` | the shortcut keys |
 | `src/image/` | decoding images on other threads, and reading ahead |
 | `src/video/` | mpv, controlled from a thread of its own |
-| `src/gpu/` | drawing with Direct3D 11 |
+| `src/gpu/` | drawing with Direct3D 11, or OpenGL on a Mac |
 | `src/ui.rs` | the title bar, controls and settings, with [egui](https://github.com/emilk/egui) |
-| `src/platform/` | what is particular to Windows |
+| `src/platform/` | what is particular to Windows and to the Mac |
 
 </details>
 
 ## Status
 
-RustMedia is young: this is version 0.3. A second file opens a second window, and it does not run on a Mac yet. Those
-come next.
+RustMedia is young: this is version 0.3. On Windows a second file opens a second window, and the Mac version is new and has
+no download yet. Those come next.
 
 Found a bug, or missing something? [Open an issue](https://github.com/LKH819/RustMedia/issues). To change the code yourself, see
 [CONTRIBUTING.md](CONTRIBUTING.md).
@@ -236,4 +267,6 @@ Videos are played by libmpv, a separate and unchanged library under the
 [GNU Lesser General Public License 2.1 or later](https://github.com/mpv-player/mpv/blob/master/LICENSE.LGPL), which you can replace
 with another build. The version used is commit [`af4a2cd749`](https://github.com/mpv-player/mpv/commit/af4a2cd749), built by
 [zhongfly/mpv-winbuild](https://github.com/zhongfly/mpv-winbuild) without GPL parts. It contains FFmpeg under version 3 of that
-license. The folder [`licences`](licences) has the texts, and an installed copy has those of every library in the program.
+license. The Mac version's mpv is 0.42 from [MPVKit](https://github.com/mpvkit/MPVKit), also without GPL parts, with FFmpeg 9.1 built
+by `scripts/fetch-mpv.sh`. The folder [`licences`](licences) has the texts, and an installed copy has those of every library in the
+program.

@@ -72,6 +72,20 @@ mod tests {
         assert_eq!(kind_of("a".as_ref()), None);
     }
 
+    /// What the Mac app says it opens, in Finder.
+    #[test]
+    fn finder_knows_the_same_files() {
+        let list = include_str!("../assets/mac/Info.plist");
+        let mut lists = list.split("<key>CFBundleTypeExtensions</key>").skip(1).map(|part| {
+            let part = part.split("</array>").next().unwrap();
+            part.split("<string>").skip(1).map(|name| name.split("</string>").next().unwrap()).collect::<Vec<_>>()
+        });
+        assert_eq!(lists.next().unwrap(), IMAGES);
+        // (Finder goes by the name alone, and a .ts can be a video)
+        assert_eq!(lists.next().unwrap(), [VIDEOS, &["ts"]].concat());
+        assert_eq!(lists.next(), None);
+    }
+
     #[test]
     fn a_ts_file_is_a_video_only_when_it_is_a_transport_stream() {
         let dir = tempfile::tempdir().unwrap();

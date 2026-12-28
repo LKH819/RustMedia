@@ -47,9 +47,19 @@ const NAMED: [(NamedKey, &str); 25] = [
 /// Characters that mean something else in the file, with their names there.
 const SPELLED: [(char, &str); 3] = [('#', "Hash"), ('"', "Quote"), ('\'', "Apostrophe")];
 
+/// The key that shortcuts are made with on this system, as the file and the panel write it.
+pub const MAIN: &str = if cfg!(target_os = "macos") { "Cmd" } else { "Ctrl" };
+
+/// Whether [`MAIN`] is held, and whether the key is that belongs to the system: the Windows key, or Ctrl on a Mac.
+pub fn main_and_system(held: ModifiersState) -> (bool, bool) {
+    let (ctrl, logo) = (held.control_key(), held.super_key());
+    if cfg!(target_os = "macos") { (logo, ctrl) } else { (ctrl, logo) }
+}
+
 /// A key with what is held with it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Combo {
+    /// [`MAIN`].
     ctrl: bool,
     alt: bool,
     shift: bool,
@@ -107,21 +117,20 @@ impl Combo {
             }
             _ => return None,
         };
-        // (what is pressed with the Windows key is the system's)
-        if held.super_key() { None } else { Combo::new(held.control_key(), held.alt_key(), held.shift_key(), code) }
+        let (main, system) = main_and_system(held);
+        if system { None } else { Combo::new(main, held.alt_key(), held.shift_key(), code) }
     }
 
     /// From the file: R, Shift+R, Ctrl+Left.
     fn parse(text: &str) -> Option<Combo> {
         let mut rest = text;
         let mut held = |name: &str| {
-            let found = rest.get(..name.len()).is_some_and(|start| start.eq_ignore_ascii_case(name)) && rest.len() > name.len();
-            if found {
-                rest = &rest[name.len()..];
-            }
-            found
+            let after = rest.get(..name.len()).filter(|start| start.eq_ignore_ascii_case(name)).and_then(|_| rest[name.len()..].strip_prefix('+'));
+            let after = after.filter(|after| !after.is_empty());
+            rest = after.unwrap_or(rest);
+            after.is_some()
         };
-        let (ctrl, alt, shift) = (held("Ctrl+"), held("Alt+"), held("Shift+"));
+        let (ctrl, alt, shift) = (held(MAIN), held("Alt"), held("Shift"));
         let mut typed = rest.chars();
         let code = match (typed.next()?, typed.next()) {
             (typed, None) => Code::Typed(typed),
@@ -137,7 +146,7 @@ impl Combo {
 
     /// The parts, with this between them.
     fn join(self, between: &str, name: String) -> String {
-        let held = [(self.ctrl, "Ctrl"), (self.alt, "Alt"), (self.shift, "Shift")];
+        let held = [(self.ctrl, MAIN), (self.alt, "Alt"), (self.shift, "Shift")];
         let held = held.into_iter().filter(|(held, _)| *held).map(|(_, name)| name.to_owned());
         held.chain([name]).collect::<Vec<_>>().join(between)
     }
@@ -319,7 +328,9 @@ mod tests {
 
     const NO: ModifiersState = ModifiersState::empty();
     const SHIFT: ModifiersState = ModifiersState::SHIFT;
-    const CTRL: ModifiersState = ModifiersState::CONTROL;
+    /// [`MAIN`], and the key that is the system's.
+    const CTRL: ModifiersState = if cfg!(target_os = "macos") { ModifiersState::SUPER } else { ModifiersState::CONTROL };
+    const SYSTEM: ModifiersState = if cfg!(target_os = "macos") { ModifiersState::CONTROL } else { ModifiersState::SUPER };
     const ALT: ModifiersState = ModifiersState::ALT;
 
     fn typed(text: &str) -> Key {
@@ -368,7 +379,8 @@ mod tests {
     fn other_programs_shortcuts_do_nothing_and_keyboards_differ() {
         check(typed("r"), CTRL, None, None);
         check(typed("f"), ALT, None, None);
-        check(typed("m"), ModifiersState::SUPER, None, None);
+        check(typed("m"), SYSTEM, None, None);
+        check(typed(","), SYSTEM, None, None);
         // AltGr + 8 is how a German keyboard types [, and a French one needs Shift for digits.
         check(typed("["), CTRL | ALT, None, Some(Action::Slower));
         check(typed("0"), SHIFT, Some(Action::Fit), None);
@@ -412,7 +424,7 @@ mod tests {
             (Key::Named(NamedKey::Control), CTRL),
             (Key::Named(NamedKey::F4), ALT),
             (Key::Named(NamedKey::Space), ALT),
-            (typed("r"), ModifiersState::SUPER),
+            (typed("r"), SYSTEM),
             (Key::Dead(Some('^')), NO),
         ] {
             assert_eq!(caught(&key, held), Caught::Waiting, "{key:?}");
@@ -437,13 +449,14 @@ mod tests {
             (Key::Named(NamedKey::PageDown), NO, "PageDown", "PageDown"),
         ] {
             let combo = pressed(&key, held);
-            assert_eq!((combo.text().as_str(), combo.label().as_str()), (file, panel));
-            assert_eq!(parse(file), Some(Some(combo)), "{file}");
+            let (file, panel) = (file.replace("Ctrl", MAIN), panel.replace("Ctrl", MAIN));
+            assert_eq!((combo.text(), combo.label()), (file.clone(), panel));
+            assert_eq!(parse(&file), Some(Some(combo)), "{file}");
         }
         assert_eq!((parse("NONE"), text(None).as_str()), (Some(None), "none"));
-        assert_eq!(parse("ctrl+shift+left"), Some(Some(pressed(&Key::Named(NamedKey::ArrowLeft), CTRL | SHIFT))));
+        assert_eq!(parse(&format!("{}+shift+left", MAIN.to_lowercase())), Some(Some(pressed(&Key::Named(NamedKey::ArrowLeft), CTRL | SHIFT))));
         for wrong in ["", " ", "Ctrl+", "Shift+1", "Ctrl+Alt+[", "Alt+F4", "Escape", "Backspace", "Hyper+R", "RR", "é+", "日本"] {
-            assert_eq!(parse(wrong), None, "{wrong:?}");
+            assert_eq!(parse(&wrong.replace("Ctrl", MAIN)), None, "{wrong:?}");
         }
     }
 

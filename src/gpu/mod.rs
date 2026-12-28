@@ -1,12 +1,20 @@
 //! The drawing layer: textures, textured triangles, and a surface for mpv to draw a video into.
 //!
-//! It is small on purpose. Each system has its own version (Direct3D 11 here), and everything above it is shared.
+//! It is small on purpose. Each system has its own version, and everything above it is shared.
 
+#[cfg(windows)]
 use std::ffi::c_void;
 use std::fmt;
 
 #[cfg(windows)]
 pub mod d3d11;
+#[cfg(target_os = "macos")]
+pub mod opengl;
+
+#[cfg(windows)]
+use d3d11::Kit;
+#[cfg(target_os = "macos")]
+use opengl::Kit;
 
 /// A texture made by [`Gpu::create_texture`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -62,11 +70,15 @@ impl fmt::Display for GpuError {
 
 impl std::error::Error for GpuError {}
 
-/// Where mpv draws a video: the frame being drawn now. The pointers are valid until that frame is presented.
+/// Where mpv draws a video: the frame being drawn now. What it holds is valid until that frame is presented.
 #[derive(Clone, Copy, Debug)]
 pub enum VideoTarget {
     /// An `ID3D11Device*` and an `ID3D11Texture2D*` made on it.
+    #[cfg(windows)]
     D3d11 { device: *mut c_void, texture: *mut c_void },
+    /// A framebuffer of the context that is current, and its size in pixels.
+    #[cfg(target_os = "macos")]
+    OpenGl { framebuffer: i32, size: (i32, i32) },
 }
 
 /// A window's drawing surface. One frame is `begin_frame`, any number of draws, then `present`.
@@ -115,13 +127,11 @@ fn check_size(w: u32, h: u32, rgba: &[u8]) -> Result<(), GpuError> {
 }
 
 /// The graphics device, on its way.
-#[cfg(windows)]
-pub struct Prepared(std::thread::JoinHandle<Result<d3d11::Kit, GpuError>>);
+pub struct Prepared(std::thread::JoinHandle<Result<Kit, GpuError>>);
 
 /// Starts making the graphics device on another thread. It takes longer than anything else at the start, and needs no window.
-#[cfg(windows)]
 pub fn prepare() -> Prepared {
-    Prepared(std::thread::spawn(d3d11::Kit::new))
+    Prepared(std::thread::spawn(Kit::new))
 }
 
 /// The drawing surface of a window, `w` by `h` pixels, once its device is ready.
@@ -130,6 +140,8 @@ pub fn create(prepared: Prepared, window: raw_window_handle::RawWindowHandle, w:
     match window {
         #[cfg(windows)]
         raw_window_handle::RawWindowHandle::Win32(handle) => Ok(Box::new(d3d11::D3d11Gpu::new(kit?, handle.hwnd.get(), w, h)?)),
+        #[cfg(target_os = "macos")]
+        raw_window_handle::RawWindowHandle::AppKit(handle) => Ok(Box::new(opengl::OpenGlGpu::new(kit?, handle.ns_view, w, h)?)),
         _ => Err(GpuError::Other("this kind of window is not supported".into())),
     }
 }

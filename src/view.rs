@@ -4,6 +4,11 @@
 const MAX_SCALE: f32 = 32.0;
 /// What one step of zooming multiplies the scale by.
 const STEP: f32 = 1.2;
+
+/// The steps that a pinch of two fingers stands for, which makes the picture larger by this part of it, or smaller when negative.
+pub fn steps_for(growth: f32) -> f32 {
+    (1.0 + growth).max(0.1).ln() / STEP.ln()
+}
 /// The smallest window a file opens in, in points: the controls have to fit.
 const SMALLEST_WINDOW: (u32, u32) = (480, 320);
 
@@ -244,6 +249,14 @@ impl View {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pinch_makes_the_picture_as_much_larger_as_it_says() {
+        assert!((STEP.powf(steps_for(0.5)) - 1.5).abs() < 1e-4);
+        assert!((STEP.powf(steps_for(-0.25)) - 0.75).abs() < 1e-4);
+        assert_eq!(steps_for(0.0), 0.0);
+        assert!(steps_for(-3.0).is_finite());
+    }
 
     /// The picture point, 0 to 1 each way, at a place in the window. For unturned pictures.
     fn point_at(view: &View, at: (f32, f32)) -> (f32, f32) {
