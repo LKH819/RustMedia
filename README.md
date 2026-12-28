@@ -46,7 +46,7 @@
   </tr>
 </table>
 
-<img alt="RustMedia playing a video, the second of three files in its folder. The title bar and the controls lie over the picture: jump back and forward, pause, the timeline, the volume, the speed and fullscreen" src="assets/readme/video.jpg" width="100%">
+<img alt="RustMedia playing a video, the second of three files in its folder. The title bar, with a button that rotates, and the controls lie over the picture: jump back and forward, pause, the timeline, the volume, the speed and fullscreen" src="assets/readme/video.jpg" width="100%">
 
 <sub>A video, just after the mouse moved. 1.5 seconds later only the picture is left.</sub>
 
@@ -57,8 +57,9 @@
 - **Videos.** Everything [mpv](https://mpv.io) plays, decoded by the graphics card where it can. Audio and subtitle tracks,
   subtitle files beside the video, speeds from 0.25 to 4, looping.
 - **Folders.** Previous and next in File Explorer's order, kept up to date while files come and go.
-- **Zoom.** Photos and videos both, towards the mouse; drag to move the picture.
-- **Your mouse, your way.** Choose what a click, the wheel and the side buttons do.
+- **Zoom and rotate.** Photos and videos both. Zoom goes towards the mouse, dragging moves the picture, and a button in the title
+  bar turns it. Only the view turns, never the file.
+- **Your mouse and keys, your way.** Choose what a click, the wheel and the side buttons do, and the key for everything else.
 - **Windows.** In "Open with" and, if you choose it, the default for your photos and videos.
 
 <img alt="RustMedia showing a photo of the moon over mountains; the title bar gives its name, its size of 1600 x 900, the zoom of 80 percent and its place in the folder, 3 of 3" src="assets/readme/photo.jpg" width="100%">
@@ -96,6 +97,9 @@ choose that, on Windows' own page.
 
 Open a file with RustMedia, drop one on its window, or run `rustmedia.exe <file>`.
 
+These are the keys at first. The tab **Keys** in the settings changes any of them but <kbd>Esc</kbd>: click a key, then press the
+new one, with <kbd>Ctrl</kbd>, <kbd>Alt</kbd> or <kbd>Shift</kbd> if you like. A key that was taken moves to its new action.
+
 | Key | Image | Video |
 |---|---|---|
 | <kbd>←</kbd> <kbd>→</kbd> | previous, next file | previous, next file |
@@ -103,7 +107,7 @@ Open a file with RustMedia, drop one on its window, or run `rustmedia.exe <file>
 | <kbd>↑</kbd> <kbd>↓</kbd> | zoom | volume |
 | <kbd>Space</kbd> | | play or pause |
 | <kbd>0</kbd> <kbd>1</kbd> | fit the window, actual size | |
-| <kbd>R</kbd>, <kbd>Shift</kbd> + <kbd>R</kbd> | rotate | |
+| <kbd>R</kbd>, <kbd>Shift</kbd> + <kbd>R</kbd> | rotate right, left | rotate right, left |
 | <kbd>A</kbd> <kbd>S</kbd> | | next audio track, next subtitle |
 | <kbd>M</kbd> | | sound off, on |
 | <kbd>[</kbd> <kbd>]</kbd> | | slower, faster |
@@ -124,7 +128,7 @@ The mouse does the same for images and videos, and the settings change any of it
 
 Dragging moves a zoomed picture, and otherwise the window. Scrolling on the volume always changes the volume.
 
-<img alt="The settings, open over a video: its audio track and subtitles, what each part of the mouse does, how far a jump goes, whether videos loop, the startup size, and automatic updates" src="assets/readme/settings.jpg" width="100%">
+<img alt="The settings, open over a video, with the tabs Playback, Mouse, Keys and General. Keys is open: a list of what each key does, such as R to rotate right, and each can be changed" src="assets/readme/settings.jpg" width="100%">
 
 <details>
 <summary><b>The other settings</b></summary>
@@ -134,6 +138,7 @@ Dragging moves a zoomed picture, and otherwise the window. Scrolling on the volu
 - **Loop videos:** off at first, so they stop at their end.
 - **Startup size:** as large as the file (at first), the same as last time, maximized, or fullscreen.
 - **Auto-update:** on at first. Off means that RustMedia never uses the network.
+- **Reset to defaults** resets the open tab only.
 
 A window opens where the last one was closed, on the same screen. It opens in the middle until you have moved one, and when that
 screen is no longer connected. The volume, and whether the sound is off, are remembered too.
@@ -206,6 +211,7 @@ needs `rustmedia.exe` and `libmpv-2.dll` side by side; without the second one, i
 |---|---|
 | `src/app.rs` | the window and its events, with [winit](https://github.com/rust-windowing/winit) |
 | `src/session.rs` | the open file, and moving through its folder |
+| `src/keys.rs` | the shortcut keys |
 | `src/image/` | decoding images on other threads, and reading ahead |
 | `src/video/` | mpv, controlled from a thread of its own |
 | `src/gpu/` | drawing with Direct3D 11 |

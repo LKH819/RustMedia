@@ -5,7 +5,8 @@ use std::time::{Duration, Instant};
 use egui::{Align2, Area, Color32, Context, FontId, Id, Order, Pos2, Rect, Response, Role, Sense, Stroke, Ui, Vec2, WidgetInfo, pos2, vec2};
 
 use crate::actions::Action;
-use crate::settings::{Choice, Settings, Visitor};
+use crate::keys::{Combo, On, SHORTCUTS};
+use crate::settings::{Category, Choice, Settings, Visitor};
 use crate::video::{PlayerState, Track};
 
 /// The title bar's height, in points.
@@ -28,6 +29,18 @@ const TEXT: Color32 = Color32::from_gray(235);
 const DIM: Color32 = Color32::from_gray(170);
 const ACCENT: Color32 = Color32::from_rgb(90, 170, 255);
 
+/// The settings panel, while it is open.
+#[derive(Clone, Copy)]
+pub struct Panel<'a> {
+    pub settings: Settings,
+    /// Why the last change could not be saved.
+    pub error: Option<&'a str>,
+    /// Which tab shows.
+    pub category: Category,
+    /// The place in [`SHORTCUTS`] of the one that waits for its new key.
+    pub catching: Option<usize>,
+}
+
 /// What there is to say about the open file.
 pub struct UiModel<'a> {
     pub name: &'a str,
@@ -36,11 +49,12 @@ pub struct UiModel<'a> {
     /// An image's size, and how many screen pixels one of its pixels takes.
     pub image: Option<((u32, u32), f32)>,
     pub video: Option<&'a PlayerState>,
+    /// There is a picture or a video to turn.
+    pub turnable: bool,
     /// How many seconds the buttons beside play and pause go back and forward.
     pub jump: u8,
     pub error: Option<&'a str>,
-    /// The settings, while their panel is open, and why the last change could not be saved.
-    pub settings: Option<(Settings, Option<&'a str>)>,
+    pub settings: Option<Panel<'a>>,
     /// This copy can be chosen in the system's list of default apps.
     pub can_be_default: bool,
     /// There is no window's edge or title to use, but a whole screen.
@@ -114,8 +128,8 @@ pub fn draw(ctx: &Context, model: &UiModel) -> Vec<Action> {
             controls(ctx, screen, model, video, &mut actions);
         }
     }
-    if let Some((settings, error)) = model.settings {
-        settings_panel(ctx, screen, settings, error, model, &mut actions);
+    if let Some(panel) = &model.settings {
+        settings_panel(ctx, screen, panel, model, &mut actions);
     }
     actions
 }
@@ -142,7 +156,8 @@ fn message(ctx: &Context, screen: Rect, headline: &str, text: &str) {
 fn title_bar(ctx: &Context, screen: Rect, model: &UiModel, actions: &mut Vec<Action>) {
     // Not interactable: between the buttons, a press goes through to the window, which moves with it.
     let bar = Rect::from_min_size(screen.min, vec2(screen.width(), TITLE_HEIGHT));
-    let buttons = Rect::from_min_max(pos2(bar.right() - 4.0 * 46.0, bar.top()), bar.max);
+    let count = if model.turnable { 5.0 } else { 4.0 };
+    let buttons = Rect::from_min_max(pos2(bar.right() - count * 46.0, bar.top()), bar.max);
     Area::new(Id::unique("title")).order(Order::Middle).interactable(false).fixed_pos(bar.min).show(ctx, |ui| {
         ui.set_opacity(model.opacity);
         let painter = ui.painter();
@@ -165,6 +180,9 @@ fn title_bar(ctx: &Context, screen: Rect, model: &UiModel, actions: &mut Vec<Act
         ui.spacing_mut().item_spacing = Vec2::ZERO;
         ui.horizontal(|ui| {
             let size = vec2(46.0, TITLE_HEIGHT);
+            if model.turnable && icon(ui, "Rotate right", size, |ui, r, stroke| round_arrow(ui, r.center() + vec2(0.0, 0.5), 6.0, 1.0, stroke)) {
+                actions.push(Action::Rotate(1));
+            }
             if icon(ui, "Settings", size, gear) {
                 actions.push(Action::ToggleSettings);
             }
@@ -185,30 +203,61 @@ fn title_bar(ctx: &Context, screen: Rect, model: &UiModel, actions: &mut Vec<Act
     });
 }
 
-/// The panel with everything that can be set, and an open video's tracks. It is above the controls, whose layer is below this one's.
-fn settings_panel(ctx: &Context, screen: Rect, settings: Settings, error: Option<&str>, model: &UiModel, actions: &mut Vec<Action>) {
-    struct Rows<'a>(&'a mut Ui);
-    impl Visitor for Rows<'_> {
-        fn setting<T: Choice>(&mut self, key: &str, name: &str, offered: &[T], value: &mut T) {
-            let label = self.0.label(egui::RichText::new(name).size(14.0).color(TEXT));
-            let list = egui::ComboBox::from_id_salt(key).width(190.0).height(260.0);
-            let list = list.selected_text(egui::RichText::new(value.label()).size(14.0)).show_ui(self.0, |ui| {
-                for choice in offered {
-                    ui.selectable_value(value, *choice, egui::RichText::new(choice.label()).size(14.0));
-                }
-            });
-            list.response.labelled_by(label.id);
-            self.0.end_row();
-        }
+/// The rows of the panel's open tab.
+struct Rows<'a> {
+    ui: &'a mut Ui,
+    /// See [`Panel::catching`].
+    catching: Option<usize>,
+    actions: &'a mut Vec<Action>,
+    /// The heading that the last shortcut was under.
+    under: Option<On>,
+}
+
+impl Visitor for Rows<'_> {
+    fn setting<T: Choice>(&mut self, key: &str, name: &str, offered: &[T], value: &mut T) {
+        let label = self.ui.label(egui::RichText::new(name).size(14.0).color(TEXT));
+        let list = egui::ComboBox::from_id_salt(key).width(190.0).height(260.0);
+        let list = list.selected_text(egui::RichText::new(value.label()).size(14.0)).show_ui(self.ui, |ui| {
+            for choice in offered {
+                ui.selectable_value(value, *choice, egui::RichText::new(choice.label()).size(14.0));
+            }
+        });
+        list.response.labelled_by(label.id);
+        self.ui.end_row();
     }
-    let mut wanted = settings;
+
+    /// The new key does not come from here: the window gets the keys.
+    fn shortcut(&mut self, at: usize, combo: &mut Option<Combo>) {
+        let shortcut = &SHORTCUTS[at];
+        if self.under.replace(shortcut.on) != Some(shortcut.on) {
+            self.ui.label(egui::RichText::new(shortcut.on.label()).size(13.0).color(DIM));
+            self.ui.end_row();
+        }
+        self.ui.label(egui::RichText::new(shortcut.name).size(14.0).color(TEXT));
+        let waits = self.catching == Some(at);
+        let text = if waits { "Press a key…".to_owned() } else { combo.map_or_else(|| "None".to_owned(), Combo::label) };
+        let button = egui::Button::new(egui::RichText::new(&text).size(14.0)).truncate().min_size(vec2(160.0, 20.0)).selected(waits);
+        let response = self.ui.add(button);
+        // (a screen reader says what the key is for, too)
+        response.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("{}: {text}", shortcut.name)));
+        if response.clicked() {
+            self.actions.push(Action::CatchKey((!waits).then_some(at)));
+        }
+        self.ui.end_row();
+    }
+}
+
+/// The panel with everything that can be set, and an open video's tracks. It is above the controls, whose layer is below this one's.
+fn settings_panel(ctx: &Context, screen: Rect, panel: &Panel, model: &UiModel, actions: &mut Vec<Action>) {
+    let mut wanted = panel.settings;
     // At the right, below its button, and never higher than the window.
     let width = 340.0_f32.min(screen.width() - 16.0);
     let place = pos2(screen.right() - width - 8.0, screen.top() + TITLE_HEIGHT + 4.0);
     let height = (screen.bottom() - place.y - 8.0).max(60.0);
-    // (without a size, egui gives it 400 points at most, and the rest has to be scrolled to)
     let area = Area::new(Id::unique("settings")).order(Order::Foreground).fixed_pos(place).constrain(false);
     area.default_size(vec2(width, height)).show(ctx, |ui| {
+        // (egui gives it the size it had, and a tab that is longer than the last one would have to be scrolled)
+        ui.set_max_size(vec2(width, height));
         let frame = egui::Frame::new().fill(Color32::from_gray(32)).stroke(Stroke::new(1.0, Color32::from_gray(70))).corner_radius(6.0);
         frame.inner_margin(12.0).show(ui, |ui| {
             ui.set_width(width - 26.0);
@@ -220,36 +269,52 @@ fn settings_panel(ctx: &Context, screen: Rect, settings: Settings, error: Option
                     }
                 });
             });
-            ui.add_space(6.0);
-            egui::ScrollArea::vertical().max_height((height - 62.0).max(40.0)).show(ui, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                for category in Category::ALL {
+                    if ui.selectable_label(panel.category == category, egui::RichText::new(category.label()).size(14.0)).clicked() {
+                        actions.push(Action::ShowCategory(category));
+                    }
+                }
+            });
+            ui.add_space(8.0);
+            // (each tab stays where it was scrolled to)
+            let list = egui::ScrollArea::vertical().id_salt(panel.category.label());
+            list.max_height((height - 96.0).max(40.0)).show(ui, |ui| {
                 ui.set_width(width - 26.0);
-                egui::Grid::new("settings rows").num_columns(2).spacing(vec2(16.0, 8.0)).show(ui, |ui| {
-                    if let Some(video) = model.video {
+                if panel.category == Category::Keys {
+                    let help = "Click a key, then press the new one. Esc cancels, Backspace leaves it without a key.";
+                    ui.label(egui::RichText::new(help).size(13.0).color(DIM));
+                    ui.add_space(6.0);
+                }
+                egui::Grid::new(("settings rows", panel.category.label())).num_columns(2).spacing(vec2(16.0, 8.0)).show(ui, |ui| {
+                    if let Some(video) = model.video.filter(|_| panel.category == Category::Playback) {
                         let audio = |track: Option<i64>| track.map(Action::SelectAudio);
                         tracks(ui, "Audio", &video.audio, false, audio, actions);
                         tracks(ui, "Subtitles", &video.subtitles, true, |track| Some(Action::SelectSubtitle(track)), actions);
                         // (these are this video's. What is below is kept, for every file)
                         ui.end_row();
                     }
-                    wanted.visit(&mut Rows(ui));
+                    wanted.visit(panel.category, &mut Rows { ui, catching: panel.catching, actions: &mut *actions, under: None });
                 });
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     if ui.button(egui::RichText::new("Reset to defaults").size(14.0)).clicked() {
-                        wanted = Settings::default();
+                        // (only this tab: who resets the mouse keeps the keys)
+                        wanted.reset(panel.category);
                     }
-                    if model.can_be_default {
+                    if model.can_be_default && panel.category == Category::General {
                         default_apps(ui, actions);
                     }
                 });
-                if let Some(error) = error {
+                if let Some(error) = panel.error {
                     ui.add_space(6.0);
                     ui.label(egui::RichText::new(format!("Not saved: {error}")).size(13.0).color(Color32::from_rgb(255, 140, 120)));
                 }
             });
         });
     });
-    if wanted != settings {
+    if wanted != panel.settings {
         actions.push(Action::ChangeSettings(wanted));
     }
 }
@@ -318,16 +383,8 @@ fn controls(ctx: &Context, screen: Rect, model: &UiModel, video: &PlayerState, a
 fn jump(ui: &mut Ui, seconds: u8, way: i32, actions: &mut Vec<Action>) {
     let name = format!("{} {seconds} seconds", if way > 0 { "Forward" } else { "Back" });
     let paint = |ui: &Ui, r: Rect, stroke: Stroke| {
-        let (middle, radius, way) = (r.center() + vec2(0.0, 1.5), 9.0, way as f32);
-        // (from the side round the bottom to the top, where its head is. Back is the mirror image)
-        let line = (0..=24).map(|step| {
-            let (sin, cos) = ((0.2 + 0.8 * step as f32 / 24.0) * std::f32::consts::TAU).sin_cos();
-            middle + radius * vec2(way * sin, -cos)
-        });
-        ui.painter().add(egui::Shape::line(line.collect(), stroke));
-        let top = middle - vec2(0.0, radius);
-        let head = vec![top - vec2(0.0, 4.0), top + vec2(way * 6.0, 0.0), top + vec2(0.0, 4.0)];
-        ui.painter().add(egui::Shape::convex_polygon(head, stroke.color, Stroke::NONE));
+        let middle = r.center() + vec2(0.0, 1.5);
+        round_arrow(ui, middle, 9.0, way as f32, stroke);
         ui.painter().text(middle, Align2::CENTER_CENTER, seconds, FontId::proportional(9.5), stroke.color);
     };
     if icon(ui, &name, vec2(34.0, 34.0), paint) {
@@ -463,6 +520,19 @@ fn dash(ui: &Ui, r: Rect, stroke: Stroke) {
     ui.painter().hline(r.x_range(), r.center().y, stroke);
 }
 
+/// An arrow round a place, clockwise when `way` is 1 and the other way when it is -1.
+fn round_arrow(ui: &Ui, middle: Pos2, radius: f32, way: f32, stroke: Stroke) {
+    // (from the side round the bottom to the top, where its head is. The other way is the mirror image)
+    let line = (0..=24).map(|step| {
+        let (sin, cos) = ((0.2 + 0.8 * step as f32 / 24.0) * std::f32::consts::TAU).sin_cos();
+        middle + radius * vec2(way * sin, -cos)
+    });
+    ui.painter().add(egui::Shape::line(line.collect(), stroke));
+    let (top, side) = (middle - vec2(0.0, radius), radius.min(8.0) / 2.0);
+    let head = vec![top - vec2(0.0, side), top + vec2(way * side * 1.5, 0.0), top + vec2(0.0, side)];
+    ui.painter().add(egui::Shape::convex_polygon(head, stroke.color, Stroke::NONE));
+}
+
 fn cross(ui: &Ui, r: Rect, stroke: Stroke) {
     ui.painter().line_segment([r.left_top(), r.right_bottom()], stroke);
     ui.painter().line_segment([r.right_top(), r.left_bottom()], stroke);
@@ -539,7 +609,12 @@ mod tests {
 
     fn model<'a>(video: Option<&'a PlayerState>) -> UiModel<'a> {
         let image = video.is_none().then_some(((6000, 4000), 0.38));
-        UiModel { name: "a file", position: Some((12, 340)), image, video, jump: 60, error: None, settings: None, can_be_default: false, fullscreen: false, opacity: 1.0 }
+        UiModel { name: "a file", position: Some((12, 340)), image, video, turnable: true, jump: 60, error: None, settings: None, can_be_default: false, fullscreen: false, opacity: 1.0 }
+    }
+
+    /// The settings' panel, with this tab open.
+    fn panel<'a>(category: Category, settings: Settings) -> Option<Panel<'a>> {
+        Some(Panel { settings, error: None, category, catching: None })
     }
 
     /// Draws twice, as egui needs to know its layout, and returns the names a screen reader gets, with the actions.
@@ -614,7 +689,7 @@ mod tests {
         let video = PlayerState { audio: vec![track(1, "Japanese", true), track(2, "French", false)], subtitles: vec![track(7, "English", true)], ..PlayerState::default() };
         // (so that Off is only in the subtitles' list)
         let settings = Settings { repeat: crate::settings::Switch::On, ..Settings::default() };
-        let open = |video| UiModel { settings: Some((settings, None)), ..model(video) };
+        let open = |video| UiModel { settings: panel(Category::Playback, settings), ..model(video) };
         for (list, choice, action) in [
             ("Japanese", "French", Action::SelectAudio(2)),
             ("English", "Off", Action::SelectSubtitle(None)),
@@ -669,27 +744,112 @@ mod tests {
 
     #[test]
     fn the_panel_shows_every_setting_and_changes_it() {
-        use crate::settings::{Press, Turn};
+        use crate::settings::{Press, Switch, Turn};
         let ctx = Context::default();
         let (names, _) = run(&ctx, &model(None), Vec::new());
         assert_eq!(run(&ctx, &model(None), click(&names, "Settings")).1, [Action::ToggleSettings]);
-        let open = |settings| UiModel { settings: Some((settings, None)), ..model(None) };
-        let now = Settings { double_click: Press::Mute, ..Settings::default() };
-        let (names, _) = run(&ctx, &open(now), Vec::new());
-        for name in ["Click", "Double-click", "Middle-click", "Scroll", "Ctrl + scroll", "Side buttons", "Mute", "Jump", "5 seconds", "Loop videos", "Off", "Startup size", "Fit the file", "Auto-update", "On"] {
-            assert!(names.iter().any(|(other, _)| other == name), "no {name}: {names:?}");
+        let now = Settings { double_click: Press::Mute, repeat: Switch::On, ..Settings::default() };
+        let mouse = ["Click", "Double-click", "Middle-click", "Scroll", "Ctrl + scroll", "Side buttons", "Mute"];
+        let tabs: [(Category, &[&str]); 4] = [
+            (Category::Playback, &["Jump", "5 seconds", "Loop videos", "On"]),
+            (Category::Mouse, &mouse),
+            (Category::Keys, &["Photos and videos", "Rotate left: Shift + R", "Photos", "Zoom in: Up", "Videos", "Play or pause: Space"]),
+            (Category::General, &["Startup size", "Fit the file", "Auto-update", "On"]),
+        ];
+        for (category, wanted) in tabs {
+            let ctx = Context::default();
+            let shown = UiModel { settings: panel(category, now), ..model(None) };
+            // (tall enough for all the keys)
+            let (names, _) = run_in(vec2(800.0, 1000.0), &ctx, &shown, Vec::new());
+            for name in wanted {
+                assert!(names.iter().any(|(other, _)| other == name), "no {name}: {names:?}");
+            }
+            for (other, there) in tabs {
+                assert!(other == category || !names.iter().any(|(name, _)| name == there[0]), "{category:?} shows {other:?}");
+                // Each tab leads to every other one.
+                let actions = run_in(vec2(800.0, 1000.0), &ctx, &shown, click(&names, other.label())).1;
+                assert_eq!(actions, [Action::ShowCategory(other)]);
+            }
         }
+        let open = |settings| UiModel { settings: panel(Category::Mouse, settings), ..model(None) };
         // Its list opens, and a choice in it is the new setting.
+        let (names, _) = run(&ctx, &open(now), Vec::new());
         run(&ctx, &open(now), click(&names, "Zoom"));
         let (names, _) = run(&ctx, &open(now), Vec::new());
         let changed = Settings { ctrl_scroll: Turn::Jump, ..now };
         assert_eq!(run(&ctx, &open(now), click(&names, "Jump back / forward")).1, [Action::ChangeSettings(changed)]);
+        // Resetting the mouse leaves the videos as they were.
         let (names, _) = run(&ctx, &open(now), Vec::new());
-        assert_eq!(run(&ctx, &open(now), click(&names, "Reset to defaults")).1, [Action::ChangeSettings(Settings::default())]);
+        let reset = Settings { double_click: Press::Fullscreen, ..now };
+        assert_eq!(run(&ctx, &open(now), click(&names, "Reset to defaults")).1, [Action::ChangeSettings(reset)]);
         assert_eq!(run(&ctx, &open(now), click(&names, "Close settings")).1, [Action::ToggleSettings]);
-        let failed = UiModel { settings: Some((now, Some("the disk is full"))), ..model(None) };
+        let failed = panel(Category::Mouse, now).map(|panel| Panel { error: Some("the disk is full"), ..panel });
+        let failed = UiModel { settings: failed, ..model(None) };
         let (names, _) = run(&ctx, &failed, Vec::new());
         assert!(names.iter().any(|(name, _)| name.contains("the disk is full")), "{names:?}");
+    }
+
+    #[test]
+    fn a_longer_tab_gets_the_room_it_needs() {
+        let video = PlayerState::default();
+        let ctx = Context::default();
+        let size = vec2(800.0, 1000.0);
+        let bottom = |category, video| {
+            let shown = UiModel { settings: panel(category, Settings::default()), ..model(video) };
+            run_in(size, &ctx, &shown, Vec::new());
+            let (names, _) = run_in(size, &ctx, &shown, Vec::new());
+            names.iter().find(|(name, _)| name == "Reset to defaults").unwrap_or_else(|| panic!("{category:?}: {names:?}")).1.bottom()
+        };
+        // From short to long and back, and when a video follows a photo while the panel is open.
+        let general = bottom(Category::General, None);
+        let (mouse, keys) = (bottom(Category::Mouse, None), bottom(Category::Keys, None));
+        assert!(general < mouse && mouse < keys && keys < size.y, "{general} {mouse} {keys}");
+        assert_eq!(bottom(Category::General, None), general);
+        let photo = bottom(Category::Playback, None);
+        assert!(bottom(Category::Playback, Some(&video)) > photo + 50.0);
+        // In a small window the panel ends above its lower edge, and the rest can be scrolled to.
+        let shown = UiModel { settings: panel(Category::Keys, Settings::default()), ..model(None) };
+        let small = vec2(480.0, 320.0);
+        run_in(small, &ctx, &shown, Vec::new());
+        run_in(small, &ctx, &shown, Vec::new());
+        let there = |y: &u32| ctx.layer_id_at(pos2(300.0, *y as f32)).is_some_and(|layer| layer.order == Order::Foreground);
+        let end = (0..320).rev().find(there);
+        assert!(end.is_some_and(|end| (290..=312).contains(&end)), "{end:?}");
+    }
+
+    #[test]
+    fn a_shortcut_waits_for_its_key() {
+        let ctx = Context::default();
+        let at = SHORTCUTS.iter().position(|shortcut| shortcut.name == "Rotate left").unwrap();
+        let mut settings = Settings::default();
+        settings.keys.0[at + 1] = None;
+        let open = |catching| UiModel { settings: panel(Category::Keys, settings).map(|panel| Panel { catching, ..panel }), ..model(None) };
+        let (names, _) = run(&ctx, &open(None), Vec::new());
+        assert!(names.iter().any(|(name, _)| name == "Fullscreen: None"), "{names:?}");
+        assert_eq!(run(&ctx, &open(None), click(&names, "Rotate left: Shift + R")).1, [Action::CatchKey(Some(at))]);
+        // It says so, and a second click gives up.
+        let (names, _) = run(&ctx, &open(Some(at)), Vec::new());
+        assert_eq!(run(&ctx, &open(Some(at)), click(&names, "Rotate left: Press a key…")).1, [Action::CatchKey(None)]);
+        // The font has what the labels need, and each fits its button beside its name.
+        for (shortcut, combo) in SHORTCUTS.iter().zip(settings.keys.0) {
+            let label = combo.map_or_else(String::new, Combo::label);
+            assert!(ctx.fonts_mut(|fonts| fonts.has_glyphs(&FontId::proportional(14.0), &label)), "{}: {label}", shortcut.name);
+        }
+        let place = |name: &str| names.iter().find(|(other, _)| other == name).unwrap().1;
+        let key = place("Next audio track: A");
+        assert!(place("Next audio track").right() <= key.left() && key.right() <= 792.0 - 12.0, "{names:?}");
+    }
+
+    #[test]
+    fn a_picture_and_a_video_can_be_turned() {
+        let video = PlayerState::default();
+        for video in [None, Some(&video)] {
+            let ctx = Context::default();
+            let (names, _) = run(&ctx, &model(video), Vec::new());
+            assert_eq!(run(&ctx, &model(video), click(&names, "Rotate right")).1, [Action::Rotate(1)]);
+        }
+        let (names, _) = run(&Context::default(), &UiModel { turnable: false, ..model(None) }, Vec::new());
+        assert!(!names.iter().any(|(name, _)| name == "Rotate right"), "{names:?}");
     }
 
     #[test]
@@ -697,7 +857,7 @@ mod tests {
         for (can_be_default, wanted) in [(true, vec![Action::ChooseDefaultApps]), (false, vec![])] {
             // In the empty window, though the title bar is hidden, and in the settings.
             let empty = UiModel { name: "", opacity: 0.0, can_be_default, ..model(None) };
-            let panel = UiModel { settings: Some((Settings::default(), None)), can_be_default, ..model(None) };
+            let panel = UiModel { settings: panel(Category::General, Settings::default()), can_be_default, ..model(None) };
             for model in [empty, panel] {
                 let ctx = Context::default();
                 run(&ctx, &model, Vec::new());

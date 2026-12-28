@@ -185,6 +185,11 @@ impl View {
         self.settle(self.zoomed);
     }
 
+    /// How far it is turned: clockwise quarter turns, 0 to 3.
+    pub fn turns(&self) -> i32 {
+        self.turns
+    }
+
     /// Turns the picture clockwise by quarter turns, around the window's middle.
     pub fn rotate(&mut self, quarter_turns: i32) {
         for _ in 0..quarter_turns.rem_euclid(4) {

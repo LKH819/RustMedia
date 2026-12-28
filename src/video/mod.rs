@@ -46,6 +46,8 @@ pub enum Command {
     SelectSubtitle(Option<i64>),
     /// Enlarges and moves the picture, as [`crate::view::View::for_mpv`] says it. The next file starts without.
     SetZoom(f32, f32, f32),
+    /// Turns the picture clockwise by quarter turns, 0 to 3, on top of what the file asks for. The next file starts without.
+    SetTurns(i32),
 }
 
 /// An audio or subtitle track.
@@ -72,7 +74,7 @@ pub struct PlayerState {
     pub volume: f64,
     pub muted: bool,
     pub speed: f64,
-    /// The picture's size as it is shown, turned and with its proportions right.
+    /// The picture's size as it is shown, turned (also by [`Command::SetTurns`]) and with its proportions right.
     pub size: Option<(u32, u32)>,
     pub audio: Vec<Track>,
     pub subtitles: Vec<Track>,
@@ -322,7 +324,7 @@ fn control(shared: &Shared, inbox: &Receiver<Message>, output: &[(&str, String)]
         // subtitles beside the video, when their name starts with the video's
         ("sub-auto", "fuzzy"),
         ("hwdec", "auto"),
-        ("reset-on-next-file", "video-zoom,video-pan-x,video-pan-y"),
+        ("reset-on-next-file", "video-zoom,video-pan-x,video-pan-y,video-rotate"),
         // an image stays (mpv gets the ones that no image decoder could read)
         ("image-display-duration", "inf"),
     ];
@@ -560,6 +562,7 @@ fn run(mpv: &Mpv, shared: &Shared, file: &mut File, command: Command) -> Result<
             set("video-pan-x", &x.to_string())?;
             set("video-pan-y", &y.to_string())
         }
+        Command::SetTurns(turns) => set("video-rotate", &(turns.rem_euclid(4) * 90).to_string()),
         Command::SelectAudio(id) => set("aid", &id.to_string()),
         Command::SelectSubtitle(id) => set("sid", &id.map_or("no".into(), |id| id.to_string())),
     }

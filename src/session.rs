@@ -147,7 +147,7 @@ pub struct Session {
     refit_at: Option<Instant>,
     /// mpv got the file because nothing else could read it. It may be an image or a video.
     last_try: bool,
-    /// Where the video is in the window. Made when it is first zoomed.
+    /// Where the video is in the window. Made when it is first zoomed or turned.
     video_view: Option<View>,
     last_seek: Option<Instant>,
     // These belong to the person, not to a file or to mpv, so they are kept here.
@@ -353,7 +353,8 @@ impl Session {
             }
             Action::Zoom { .. } | Action::Fit | Action::ActualSize | Action::ToggleFit { .. } | Action::Rotate(_) => self.change_view(action, now),
             Action::ToggleFullscreen | Action::Back | Action::Minimize | Action::ToggleMaximize | Action::Close => return false,
-            Action::ToggleSettings | Action::ChangeSettings(_) | Action::ChooseDefaultApps | Action::Jump(_) => return false,
+            Action::ToggleSettings | Action::ShowCategory(_) | Action::CatchKey(_) | Action::ChangeSettings(_) => return false,
+            Action::ChooseDefaultApps | Action::Jump(_) => return false,
             // (each is named, so that a new one cannot end up here unnoticed)
             Action::TogglePlay | Action::SeekBy(_) | Action::SeekTo { .. } | Action::VolumeBy(_) => self.control_player(action, now),
             Action::ToggleMute | Action::Slower | Action::Faster | Action::NextAudio | Action::NextSubtitle => self.control_player(action, now),
@@ -371,10 +372,14 @@ impl Session {
             Action::ActualSize => view.actual_size(),
             Action::ToggleFit { at } => view.toggle_fit(at),
             Action::Rotate(turns) => {
-                let Shown::Image(image) = &mut self.shown else { return };
-                image.view.rotate(turns);
-                // (turned, it has another room)
-                self.refit_at = Some(now);
+                view.rotate(turns);
+                let turns = view.turns();
+                if let Shown::Image(_) = self.shown {
+                    // (turned, it has another room)
+                    self.refit_at = Some(now);
+                } else if let Some(player) = &self.player {
+                    player.send(Command::SetTurns(turns));
+                }
             }
             _ => {}
         }
@@ -887,6 +892,27 @@ mod tests {
         assert!(matches!(session.shown, Shown::Error(_)) && !session.needs_player());
         act(&mut session, Action::Next);
         wait_for(&mut session, "other image", image_named("3.jpg"));
+    }
+
+    #[test]
+    fn a_video_turns_like_an_image_and_the_next_file_starts_upright() {
+        let (mut session, dir) = session(&[("clip.mp4", "1.mp4"), ("clip.mp4", "2.mp4")]);
+        session.open(&dir.path().join("1.mp4"), Instant::now());
+        wait_for(&mut session, "video", |s| playing(s) && state(s).size == Some((320, 180)));
+        act(&mut session, Action::Rotate(1));
+        wait_for(&mut session, "a turned video", |s| state(s).size == Some((180, 320)));
+        // At its end, too.
+        wait_for(&mut session, "the end", |s| state(s).ended);
+        act(&mut session, Action::Rotate(-1));
+        wait_for(&mut session, "an upright video", |s| state(s).size == Some((320, 180)));
+        act(&mut session, Action::Rotate(-1));
+        wait_for(&mut session, "a video turned the other way", |s| state(s).size == Some((180, 320)));
+        act(&mut session, Action::Next);
+        wait_for(&mut session, "other video", |s| playing(s) && state(s).size == Some((320, 180)));
+        assert!(session.video_view.is_none());
+        // Its first turn starts from upright again.
+        act(&mut session, Action::Rotate(1));
+        assert_eq!(session.video_view.as_ref().unwrap().turns(), 1);
     }
 
     #[test]

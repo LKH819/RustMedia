@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use rustmedia::gpu::{Filter, Gpu, TextureId};
 use rustmedia::video::{Command, Player, PlayerState};
+use rustmedia::view::View;
 
 fn media(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/media").join(name)
@@ -318,4 +319,27 @@ fn a_video_is_zoomed_and_moved_and_the_next_one_is_whole_again() {
     until(&mut player, "cyan alone", &|pixels| [60, 160, 315].into_iter().all(|x| cyan(at(pixels, x, 90))));
     player.send(Command::Open(media("clip.mp4")));
     until(&mut player, "whole picture again", &whole);
+
+    // Turned while paused, the red bar is at the top and the cyan one at the bottom, with black beside the picture.
+    player.send(Command::TogglePlay);
+    let mut view = View::filling((320, 180), (320, 180));
+    view.rotate(1);
+    let black = |p: [u8; 4]| p[..3].iter().all(|&c| c < 30);
+    let turned = |pixels: &[u8]| red(at(pixels, 115, 5)) && cyan(at(pixels, 205, 174)) && black(at(pixels, 20, 90)) && black(at(pixels, 300, 90));
+    player.send(Command::SetTurns(view.turns()));
+    until(&mut player, "turned picture", &turned);
+    // Eight times as large, and dragged as far as it goes: the picture has to follow the mouse on both axes.
+    while view.scale() < 0.5625 * 8.0 {
+        view.zoom(1.0, (160.0, 90.0));
+    }
+    let mut drag = |player: &mut Player, what: &str, by: f32, done: &dyn Fn(&[u8]) -> bool| {
+        view.pan(by, by);
+        let (zoom, x, y) = view.for_mpv();
+        player.send(Command::SetZoom(zoom, x, y));
+        until(player, what, done);
+    };
+    drag(&mut player, "its upper left corner", 9999.0, &|pixels| [5, 50, 100].into_iter().all(|x| red(at(pixels, x, 90))));
+    drag(&mut player, "its lower right corner", -9999.0, &|pixels| [220, 270, 315].into_iter().all(|x| cyan(at(pixels, x, 90))));
+    player.send(Command::Open(media("clip.mp4")));
+    until(&mut player, "upright picture", &whole);
 }

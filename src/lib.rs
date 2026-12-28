@@ -5,6 +5,7 @@ pub mod app;
 pub mod folder;
 pub mod gpu;
 pub mod image;
+pub mod keys;
 pub mod media;
 pub mod overlay;
 pub mod platform;

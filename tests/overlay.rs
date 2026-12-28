@@ -10,8 +10,8 @@ use common::{HiddenWindow, pixel};
 use rustmedia::actions::Action;
 use rustmedia::gpu::Gpu;
 use rustmedia::overlay::Overlay;
-use rustmedia::settings::Settings;
-use rustmedia::ui::UiModel;
+use rustmedia::settings::{Category, Settings};
+use rustmedia::ui::{Panel, UiModel};
 use rustmedia::video::{PlayerState, Track};
 
 const SIZE: (u32, u32) = (800, 600);
@@ -22,7 +22,7 @@ fn draw(overlay: &mut Overlay, gpu: &mut dyn Gpu, model: &UiModel) -> Vec<Action
 }
 
 fn model<'a>(name: &'a str, video: Option<&'a PlayerState>, opacity: f32) -> UiModel<'a> {
-    UiModel { name, position: Some((1, 2)), image: None, video, jump: 5, error: None, settings: None, can_be_default: false, fullscreen: false, opacity }
+    UiModel { name, position: Some((1, 2)), image: None, video, turnable: true, jump: 5, error: None, settings: None, can_be_default: false, fullscreen: false, opacity }
 }
 
 #[test]
@@ -48,7 +48,8 @@ fn a_menu_opens_and_escape_closes_it() {
     assert!(volume[0] > 400 && !overlay.is_volume_at(volume[0] as f32, 550.0));
 
     // The list of subtitles is somewhere in the upper part of the settings.
-    let shown = UiModel { settings: Some((Settings::default(), None)), ..shown };
+    let panel = Panel { settings: Settings::default(), error: None, category: Category::Playback, catching: None };
+    let shown = UiModel { settings: Some(panel), ..shown };
     draw(&mut overlay, &mut gpu, &shown);
     let opened = (80..200).step_by(10).any(|y| {
         overlay.pointer_moved(700.0, y as f32);

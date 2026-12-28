@@ -14,15 +14,16 @@ use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::raw_window_handle::HasWindowHandle;
 use winit::window::{CursorIcon, Fullscreen, ResizeDirection, Window, WindowId};
 
-use crate::actions::{Action, VOLUME_STEP, action_for_key};
+use crate::actions::{Action, VOLUME_STEP};
 use crate::gpu::{self, Gpu, GpuError, Prepared, TextureId, Vertex};
 use crate::image::Picture;
+use crate::keys::{Caught, caught};
 use crate::media::MediaKind;
 use crate::overlay::Overlay;
 use crate::session::{Layer, SHOW_ANYWAY, Session, Shown};
-use crate::settings::{Last, LastWindow, Notches, Place, Startup, Store, Switch};
+use crate::settings::{Category, Last, LastWindow, Notches, Place, Startup, Store, Switch};
 use crate::timings::{self, mark};
-use crate::ui::{AutoHide, TITLE_HEIGHT, UiModel};
+use crate::ui::{AutoHide, Panel, TITLE_HEIGHT, UiModel};
 use crate::video::Player;
 use crate::view::{Area, initial_window_size, part_of_screen, remembered_window_size};
 
@@ -231,6 +232,10 @@ struct App {
     settings: Store,
     /// Their panel is open.
     settings_open: bool,
+    /// The tab it shows, or will show.
+    category: Category,
+    /// The shortcut that gets the next key. Only while the panel is open.
+    catching: Option<usize>,
     modifiers: ModifiersState,
     mouse: Mouse,
     /// The screen is kept on.
@@ -261,6 +266,8 @@ impl App {
         App {
             settings,
             settings_open: false,
+            category: Category::default(),
+            catching: None,
             options,
             proxy,
             prepared: Some(prepared),
@@ -582,10 +589,16 @@ impl App {
             position: session.position(),
             image: if let Shown::Image(image) = session.shown() { Some((image.size(), image.view.scale())) } else { None },
             video: video.as_ref(),
+            turnable: matches!(session.shown(), Shown::Image(_) | Shown::Video { .. }),
             jump: self.settings.get().jump.seconds(),
             // (while the next file opens, the name is that file's already)
             error: if let (Shown::Error(reason), None) = (session.shown(), session.opening_since()) { Some(reason) } else { None },
-            settings: self.settings_open.then(|| (self.settings.get(), self.settings.error())),
+            settings: self.settings_open.then(|| Panel {
+                settings: self.settings.get(),
+                error: self.settings.error(),
+                category: self.category,
+                catching: self.catching,
+            }),
             can_be_default: crate::platform::can_be_default(),
             fullscreen,
             opacity: self.opacity,
@@ -629,6 +642,7 @@ impl App {
             }
             Action::ToggleSettings | Action::Back if self.settings_open => {
                 self.settings_open = false;
+                self.catching = None;
                 self.auto_hide.moved(Instant::now());
                 window.request_redraw();
             }
@@ -639,7 +653,16 @@ impl App {
                 window.request_redraw();
             }
             Action::ChooseDefaultApps => crate::platform::choose_default_apps(),
+            Action::ShowCategory(category) => {
+                (self.category, self.catching) = (category, None);
+                window.request_redraw();
+            }
+            Action::CatchKey(shortcut) => {
+                self.catching = shortcut;
+                window.request_redraw();
+            }
             Action::ChangeSettings(settings) => {
+                self.catching = None;
                 self.settings.set(settings);
                 session.set_repeat(settings.repeat == Switch::On);
                 window.request_redraw();
@@ -929,7 +952,22 @@ impl ApplicationHandler<Wake> for App {
                     Key::Unidentified(_) => event.key_without_modifiers(),
                     key => key.clone(),
                 };
-                let Some(action) = action_for_key(&key, self.modifiers, session.kind()) else { return };
+                if let Some(shortcut) = self.catching {
+                    let mut settings = self.settings.get();
+                    let action = match caught(&key, self.modifiers) {
+                        // (a key that is still held from before is not an answer)
+                        _ if event.repeat => return,
+                        Caught::Waiting => return,
+                        Caught::Cancelled => Action::CatchKey(None),
+                        Caught::Chosen(combo) => {
+                            settings.keys.set(shortcut, combo);
+                            Action::ChangeSettings(settings)
+                        }
+                    };
+                    self.act(event_loop, action);
+                    return;
+                }
+                let Some(action) = self.settings.get().keys.action(&key, self.modifiers, session.kind()) else { return };
                 let browses = matches!(action, Action::Next | Action::Previous);
                 let steady = matches!(action, Action::Zoom { .. } | Action::VolumeBy(_) | Action::Jump(_));
                 // A held key browses as fast as files open, so each of them is seen. Keys that switch something count once.

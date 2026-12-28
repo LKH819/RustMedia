@@ -1,5 +1,4 @@
-//! What the person chose: what the mouse does, for images and videos alike, and how the window starts. And the file that keeps
-//! it.
+//! What the person chose: what the mouse and the keys do, how videos play, and how the window starts. And the file that keeps it.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -8,6 +7,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crate::actions::{Action, VOLUME_STEP};
+use crate::keys::{self, Combo, Keys, SHORTCUTS};
 
 /// Something that a setting can be set to.
 pub trait Choice: Copy + PartialEq + 'static {
@@ -310,6 +310,7 @@ pub struct Settings {
     pub scroll: Turn,
     pub ctrl_scroll: Turn,
     pub side_buttons: Turn,
+    pub keys: Keys,
     pub jump: Jump,
     /// Whether a video starts again when it ends.
     pub repeat: Switch,
@@ -327,6 +328,7 @@ impl Default for Settings {
             scroll: Turn::Files,
             ctrl_scroll: Turn::Zoom,
             side_buttons: Turn::Files,
+            keys: Keys::default(),
             jump: FIVE_SECONDS,
             repeat: Switch::Off,
             startup: Startup::File,
@@ -335,10 +337,37 @@ impl Default for Settings {
     }
 }
 
-/// Something that goes through all settings: the file's reader and writer, and the panel.
+/// The settings that belong together: a tab of the panel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Category {
+    #[default]
+    Playback,
+    Mouse,
+    Keys,
+    General,
+}
+
+impl Category {
+    /// In the panel's order.
+    pub const ALL: [Category; 4] = [Category::Playback, Category::Mouse, Category::Keys, Category::General];
+
+    /// On its tab.
+    pub fn label(self) -> &'static str {
+        match self {
+            Category::Playback => "Playback",
+            Category::Mouse => "Mouse",
+            Category::Keys => "Keys",
+            Category::General => "General",
+        }
+    }
+}
+
+/// Something that goes through settings: the file's reader and writer, and the panel.
 pub trait Visitor {
     /// `key`: its name in the file. `name`: its name in the panel. `offered`: what it can be set to.
     fn setting<T: Choice>(&mut self, key: &str, name: &str, offered: &[T], value: &mut T);
+    /// The key of the shortcut at this place in [`SHORTCUTS`].
+    fn shortcut(&mut self, at: usize, combo: &mut Option<Combo>);
 }
 
 /// A click acts at once, before it can be known whether a second one follows. So it only does what a second one undoes.
@@ -366,19 +395,73 @@ fn entries(text: &str) -> impl Iterator<Item = (&str, &str)> {
     })
 }
 
+/// Takes what the file's lines say. What is missing or not understood stays as it was.
+struct Reader<'a>(Vec<(&'a str, &'a str)>);
+
+impl Reader<'_> {
+    fn written(&self, key: &str) -> Option<&str> {
+        self.0.iter().find(|(other, _)| *other == key).map(|(_, written)| *written)
+    }
+}
+
+impl Visitor for Reader<'_> {
+    fn setting<T: Choice>(&mut self, key: &str, _: &str, offered: &[T], value: &mut T) {
+        let Some(written) = self.written(key) else { return };
+        *value = offered.iter().copied().find(|choice| choice.key() == written).unwrap_or(*value);
+    }
+
+    fn shortcut(&mut self, at: usize, combo: &mut Option<Combo>) {
+        *combo = self.written(SHORTCUTS[at].key).and_then(keys::parse).unwrap_or(*combo);
+    }
+}
+
+/// Writes the file's lines.
+struct Writer(String);
+
+impl Visitor for Writer {
+    fn setting<T: Choice>(&mut self, key: &str, _: &str, offered: &[T], value: &mut T) {
+        let offered: Vec<_> = offered.iter().map(|choice| choice.key()).collect();
+        self.0 += &format!("{key} = \"{}\"  # {}\n", value.key(), offered.join(", "));
+    }
+
+    fn shortcut(&mut self, at: usize, combo: &mut Option<Combo>) {
+        self.0 += &format!("{} = \"{}\"\n", SHORTCUTS[at].key, keys::text(*combo));
+    }
+}
+
 impl Settings {
-    /// Shows every setting to the visitor, in the panel's order.
-    pub fn visit(&mut self, visitor: &mut impl Visitor) {
-        visitor.setting("click", "Click", CLICK, &mut self.click);
-        visitor.setting("double_click", "Double-click", PRESS, &mut self.double_click);
-        visitor.setting("middle_click", "Middle-click", PRESS, &mut self.middle_click);
-        visitor.setting("scroll", "Scroll", WHEEL, &mut self.scroll);
-        visitor.setting("ctrl_scroll", "Ctrl + scroll", WHEEL, &mut self.ctrl_scroll);
-        visitor.setting("side_buttons", "Side buttons", SIDE, &mut self.side_buttons);
-        visitor.setting("jump_seconds", "Jump", JUMP, &mut self.jump);
-        visitor.setting("loop_videos", "Loop videos", SWITCH, &mut self.repeat);
-        visitor.setting("startup_size", "Startup size", STARTUP, &mut self.startup);
-        visitor.setting("auto_update", "Auto-update", SWITCH, &mut self.auto_update);
+    /// Shows the settings of one category to the visitor, in the panel's order.
+    pub fn visit(&mut self, category: Category, visitor: &mut impl Visitor) {
+        match category {
+            Category::Playback => {
+                visitor.setting("jump_seconds", "Jump", JUMP, &mut self.jump);
+                visitor.setting("loop_videos", "Loop videos", SWITCH, &mut self.repeat);
+            }
+            Category::Mouse => {
+                visitor.setting("click", "Click", CLICK, &mut self.click);
+                visitor.setting("double_click", "Double-click", PRESS, &mut self.double_click);
+                visitor.setting("middle_click", "Middle-click", PRESS, &mut self.middle_click);
+                visitor.setting("scroll", "Scroll", WHEEL, &mut self.scroll);
+                visitor.setting("ctrl_scroll", "Ctrl + scroll", WHEEL, &mut self.ctrl_scroll);
+                visitor.setting("side_buttons", "Side buttons", SIDE, &mut self.side_buttons);
+            }
+            Category::Keys => {
+                for (at, combo) in self.keys.0.iter_mut().enumerate() {
+                    visitor.shortcut(at, combo);
+                }
+            }
+            Category::General => {
+                visitor.setting("startup_size", "Startup size", STARTUP, &mut self.startup);
+                visitor.setting("auto_update", "Auto-update", SWITCH, &mut self.auto_update);
+            }
+        }
+    }
+
+    /// Sets one category as it is at first.
+    pub fn reset(&mut self, category: Category) {
+        let mut first = Writer(String::new());
+        Settings::default().visit(category, &mut first);
+        self.visit(category, &mut Reader(entries(&first.0).collect()));
     }
 
     /// What is in the file now, for a process that has no window to wait for a [`Store`].
@@ -388,28 +471,22 @@ impl Settings {
 
     /// From the file's text. What is missing or not understood has its default.
     fn parse(text: &str) -> Settings {
-        struct Reader<'a>(Vec<(&'a str, &'a str)>);
-        impl Visitor for Reader<'_> {
-            fn setting<T: Choice>(&mut self, key: &str, _: &str, offered: &[T], value: &mut T) {
-                let Some((_, written)) = self.0.iter().find(|(other, _)| *other == key) else { return };
-                *value = offered.iter().copied().find(|choice| choice.key() == *written).unwrap_or(*value);
-            }
-        }
         let mut settings = Settings::default();
-        settings.visit(&mut Reader(entries(text).collect()));
+        let mut reader = Reader(entries(text).collect());
+        for category in Category::ALL {
+            settings.visit(category, &mut reader);
+        }
         settings
     }
 
     fn text(mut self) -> String {
-        struct Writer(String);
-        impl Visitor for Writer {
-            fn setting<T: Choice>(&mut self, key: &str, _: &str, offered: &[T], value: &mut T) {
-                let offered: Vec<_> = offered.iter().map(|choice| choice.key()).collect();
-                self.0 += &format!("{key} = \"{}\"  # {}\n", value.key(), offered.join(", "));
-            }
-        }
         let mut writer = Writer("# RustMedia's settings. The panel behind the gear writes this file.\n".into());
-        self.visit(&mut writer);
+        for category in Category::ALL {
+            if category == Category::Keys {
+                writer.0 += "# Keys are written like R, F5, Space, Ctrl+Left or Shift+R. Without a key: none.\n";
+            }
+            self.visit(category, &mut writer);
+        }
         writer.0
     }
 }
@@ -449,6 +526,7 @@ impl Kept {
 }
 
 /// What the store's thread is asked to do. `u64`: how many changes there had been.
+#[allow(clippy::large_enum_variant)] // (only a few exist at a time)
 enum Task {
     Read(u64),
     Write(Settings),
@@ -457,6 +535,7 @@ enum Task {
 }
 
 /// What it answers.
+#[allow(clippy::large_enum_variant)] // (only a few exist at a time)
 enum Answer {
     Read(u64, Kept),
     Written(Result<(), String>),
@@ -593,6 +672,7 @@ mod tests {
         scroll: Turn::Volume,
         ctrl_scroll: Turn::Jump,
         side_buttons: Turn::Jump,
+        keys: Keys([None; keys::COUNT]),
         jump: JUMP[4],
         repeat: Switch::On,
         startup: Startup::Last,
@@ -604,6 +684,42 @@ mod tests {
     fn the_file_keeps_every_setting() {
         assert_eq!(Settings::parse(&OTHER.text()), OTHER);
         assert_eq!(Settings::parse(&Settings::default().text()), Settings::default());
+    }
+
+    #[test]
+    fn a_category_is_reset_without_the_others() {
+        for category in Category::ALL {
+            let mut settings = OTHER;
+            settings.reset(category);
+            assert_ne!(settings, OTHER, "{category:?}");
+            // The rest is as it was, and reset too it is all at first.
+            for other in Category::ALL.into_iter().filter(|other| *other != category) {
+                let lines = |mut settings: Settings| {
+                    let mut writer = Writer(String::new());
+                    settings.visit(other, &mut writer);
+                    writer.0
+                };
+                assert_eq!(lines(settings), lines(OTHER), "{category:?} changed {other:?}");
+            }
+            Category::ALL.into_iter().for_each(|other| settings.reset(other));
+            assert_eq!(settings, Settings::default());
+        }
+    }
+
+    #[test]
+    fn an_older_or_edited_file_keeps_what_it_says_about_keys() {
+        let settings = Settings::parse("click = \"nothing\"\nkey_mute = \"Ctrl+Shift+M\" # mine\nkey_play = 'none'\nkey_fit = \"Hash\"\nkey_slower = \"banana\"\n");
+        let mut wanted = Settings { click: Press::Nothing, ..Settings::default() };
+        for (at, shortcut) in SHORTCUTS.iter().enumerate() {
+            match shortcut.key {
+                "key_mute" => wanted.keys.0[at] = keys::parse("Ctrl+Shift+M").unwrap(),
+                "key_play" => wanted.keys.0[at] = None,
+                "key_fit" => wanted.keys.0[at] = keys::parse("Hash").unwrap(),
+                _ => {}
+            }
+        }
+        assert_eq!(settings, wanted);
+        assert_eq!(Settings::parse(&settings.text()), settings);
     }
 
     #[test]
