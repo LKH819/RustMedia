@@ -222,7 +222,7 @@ needs `rustmedia.exe` and `libmpv-2.dll` side by side; without the second one, i
 
 ## Status
 
-RustMedia is young: this is version 0.2. A second file opens a second window, and it does not run on a Mac yet. Those
+RustMedia is young: this is version 0.3. A second file opens a second window, and it does not run on a Mac yet. Those
 come next.
 
 Found a bug, or missing something? [Open an issue](https://github.com/LKH819/RustMedia/issues). To change the code yourself, see
