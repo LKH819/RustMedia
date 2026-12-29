@@ -260,8 +260,8 @@ disk image in `dist`. Open it and drag RustMedia into Applications.
 
 ## Status
 
-This is version 0.4, the first with a download for the Mac. The Mac version does not update itself. On Windows a second file still
-opens a second window. That comes next.
+This is version 0.5. The Mac version does not update itself. On Windows a second file still opens a second window.
+That comes next.
 
 Found a bug, or missing something? [Open an issue](https://github.com/LKH819/RustMedia/issues). To change the code yourself, see
 [CONTRIBUTING.md](CONTRIBUTING.md).
