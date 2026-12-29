@@ -1,4 +1,4 @@
-<img alt="RustMedia: a small, fast viewer for images and videos on Windows. Written in Rust. Drawn as a RustMedia window playing a video of a sunset over mountains" src="assets/readme/cover.png" width="100%">
+<img alt="RustMedia: a small, fast viewer for images and videos on Windows and Mac. Written in Rust. Drawn as a RustMedia window playing a video of a sunset over mountains" src="assets/readme/cover.png" width="100%">
 
 <p align="center">
   <b>Open a photo or a video, and see nothing else.</b><br>
@@ -257,8 +257,8 @@ disk image in `dist`. Open it and drag RustMedia into Applications.
 
 ## Status
 
-RustMedia is young: this is version 0.4, the first with a download for the Mac. The Mac version does not
-update itself. On Windows a second file still opens a second window. That comes next.
+This is version 0.4, the first with a download for the Mac. The Mac version does not update itself. On Windows a second file still
+opens a second window. That comes next.
 
 Found a bug, or missing something? [Open an issue](https://github.com/LKH819/RustMedia/issues). To change the code yourself, see
 [CONTRIBUTING.md](CONTRIBUTING.md).
