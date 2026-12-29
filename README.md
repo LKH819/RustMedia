@@ -3,7 +3,7 @@
 <p align="center">
   <b>Open a photo or a video, and see nothing else.</b><br>
   One borderless window for both, with the rest of the folder an arrow key away.<br>
-  Written in Rust, for Windows.
+  Written in Rust, for Windows and Mac.
 </p>
 
 <table align="center">
@@ -17,6 +17,7 @@
 
 <p align="center">
   <img alt="Windows 11, x64" src="https://img.shields.io/badge/Windows_11-x64-3d3d44?labelColor=232326">
+  <img alt="macOS 13 or later, Apple silicon" src="https://img.shields.io/badge/macOS_13+-Apple_silicon-3d3d44?labelColor=232326">
   <img alt="Rust 1.96 or later" src="https://img.shields.io/badge/Rust-1.96+-3d3d44?labelColor=232326&logo=rust&logoColor=white">
   <img alt="Videos are played by mpv" src="https://img.shields.io/badge/video-mpv-3d3d44?labelColor=232326">
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-3d3d44?labelColor=232326"></a>
@@ -24,6 +25,7 @@
 
 <p align="center">
   <a href="https://github.com/LKH819/RustMedia/releases/latest/download/RustMediaPlayer-win-Setup.exe"><img alt="Download for Windows" src="https://img.shields.io/badge/Download_for_Windows-D9602B?style=for-the-badge"></a>
+  <a href="https://github.com/LKH819/RustMedia/releases/latest/download/RustMedia-mac.dmg"><img alt="Download for Mac" src="https://img.shields.io/badge/Download_for_Mac-D9602B?style=for-the-badge"></a>
   <a href="https://github.com/LKH819/RustMedia/releases/latest/download/RustMediaPlayer-win-Portable.zip"><img alt="Portable zip" src="https://img.shields.io/badge/Portable_zip-232326?style=for-the-badge"></a>
 </p>
 
@@ -66,15 +68,18 @@
 
 ## Install
 
-[**Download RustMediaPlayer-win-Setup.exe**](https://github.com/LKH819/RustMedia/releases/latest/download/RustMediaPlayer-win-Setup.exe)
+**On Windows:** [download RustMediaPlayer-win-Setup.exe](https://github.com/LKH819/RustMedia/releases/latest/download/RustMediaPlayer-win-Setup.exe)
 (about 60 MB) and open it. It installs for you only, without questions and without administrator rights.
 
 If Windows says "Windows protected your PC", click **More info**, then **Run anyway**: the installer is not code-signed yet.
 
-**On a Mac** (Apple silicon, macOS 13 or later) there is no download yet: [build it](#build-from-source), which takes a few minutes.
+**On a Mac** (Apple silicon, macOS 13 or later):
+[download RustMedia-mac.dmg](https://github.com/LKH819/RustMedia/releases/latest/download/RustMedia-mac.dmg), open it, and drag
+RustMedia into Applications. It is not signed by Apple, so macOS stops it the first time you open it. Then go to System Settings ›
+Privacy & Security, scroll down and click **Open Anyway**. Its differences are under [On a Mac](#on-a-mac).
 
-**To open files with a double-click**, press **Choose default apps** in RustMedia's empty window or in its settings. Only you can
-choose that, on Windows' own page.
+**To open files with a double-click** on Windows, press **Choose default apps** in RustMedia's empty window or in its settings.
+Only you can choose that, on Windows' own page.
 
 <details>
 <summary><b>Portable, updating, another folder, uninstalling</b></summary>
@@ -106,8 +111,7 @@ The same program, with a Mac's habits:
 - HEIC, AVIF, camera RAW and everything else that Preview opens are read by macOS.
 - To make it the default, select a file in Finder, press <kbd>Cmd</kbd> + <kbd>I</kbd>, choose RustMedia under **Open with**, and
   press **Change All**.
-- It does not update itself, and never uses the network.
-- It is not signed by Apple. A copy that came from the internet has to be allowed once, in System Settings › Privacy & Security.
+- It does not update itself, and never uses the network. For a newer version, download it again and replace the one in Applications.
 - It keeps your settings in `~/Library/Application Support/RustMedia` and mpv's graphics code in `~/Library/Caches/RustMedia`.
 
 ## Keys and mouse
@@ -253,8 +257,8 @@ disk image in `dist`. Open it and drag RustMedia into Applications.
 
 ## Status
 
-RustMedia is young: this is version 0.3. On Windows a second file opens a second window, and the Mac version is new and has
-no download yet. Those come next.
+RustMedia is young: this is version 0.4, the first with a download for the Mac. The Mac version does not
+update itself. On Windows a second file still opens a second window. That comes next.
 
 Found a bug, or missing something? [Open an issue](https://github.com/LKH819/RustMedia/issues). To change the code yourself, see
 [CONTRIBUTING.md](CONTRIBUTING.md).
