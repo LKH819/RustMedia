@@ -24,6 +24,7 @@ codesign --verify --deep --strict "$app"
 
 ln -s /Applications "$image/Applications"
 mkdir -p "$root/dist"
-made="$root/dist/RustMedia-$version-mac.dmg"
+# (without the version, so the link to the newest one never changes)
+made="$root/dist/RustMedia-mac.dmg"
 hdiutil create -quiet -ov -volname RustMedia -srcfolder "$image" -fs HFS+ -format ULFO "$made"
 ls -lh "$made"
