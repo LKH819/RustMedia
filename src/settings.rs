@@ -125,6 +125,11 @@ impl Notches {
     }
 }
 
+/// The notches of a mouse wheel on a Mac, which speeds the wheel up: a slow notch arrives as a small part of a line.
+pub fn whole_notches(lines: f32) -> f32 {
+    if lines == 0.0 { 0.0 } else { lines.signum() * lines.abs().max(1.0) }
+}
+
 impl Turn {
     /// What the wheel does. `steps`: notches, away from the person when positive. `at`: where the mouse is.
     pub fn wheel(self, steps: f32, at: Option<(f32, f32)>, notches: &mut Notches) -> Option<Action> {
@@ -272,7 +277,7 @@ impl Sound {
     }
 }
 
-/// Where the window's middle was when it was closed, in pixels of the whole desktop. The middle, because the next file may need
+/// Where the window's middle was when it was closed, in pixels of the whole desktop, or on a Mac in points. The middle, because the next file may need
 /// a window of another size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Place(pub i32, pub i32);
@@ -551,7 +556,7 @@ pub struct Store {
     last: Last,
     changes: u64,
     error: Option<String>,
-    /// `None` only while it is dropped.
+    /// `None` once it is finished.
     tasks: Option<Sender<Task>>,
     answers: Receiver<Answer>,
     thread: Option<JoinHandle<()>>,
@@ -655,13 +660,20 @@ impl Store {
     }
 }
 
-impl Drop for Store {
-    fn drop(&mut self) {
-        // A change made just before closing is still saved.
+impl Store {
+    /// Waits until every change is saved. None can be made after this.
+    pub fn finish(&mut self) {
         self.tasks = None;
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+    }
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        // A change made just before closing is still saved.
+        self.finish();
     }
 }
 
@@ -878,6 +890,27 @@ mod tests {
         // A touchpad: parts of a notch add up, and turning back starts anew.
         assert_eq!([turn(-0.4), turn(-0.4), turn(-0.4), turn(-0.4)], [None, None, Some(Action::Next), None]);
         assert_eq!([turn(0.7), turn(0.4)], [None, Some(Action::Previous)]);
+    }
+
+    #[test]
+    fn every_notch_of_a_macs_wheel_counts() {
+        assert_eq!([0.1, -0.1, 1.0, -3.5, 0.0, -0.0].map(whole_notches), [1.0, -1.0, 1.0, -3.5, 0.0, 0.0]);
+        let mut notches = Notches::default();
+        let mut turn = |lines| Turn::Files.wheel(whole_notches(lines), None, &mut notches);
+        assert_eq!([turn(-0.1), turn(-0.1), turn(0.1)], [Some(Action::Next), Some(Action::Next), Some(Action::Previous)]);
+    }
+
+    #[test]
+    fn what_is_remembered_is_saved_once_the_store_is_finished() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let last = Last { window: Some(LAST), place: Some(Place(5, 6)), sound: Some(Sound { volume: 35, muted: false }) };
+        let mut store = Store::open(Some(path.clone()), Arc::new(|| {}));
+        store.remember(last);
+        store.finish();
+        // (the store still lives: a Mac ends the program without dropping it)
+        assert_eq!(Kept::read(&path).last, last);
+        store.finish();
     }
 
     #[test]
