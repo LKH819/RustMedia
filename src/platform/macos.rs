@@ -224,6 +224,9 @@ fn is_away(flags: u32) -> bool {
     flags & DATALESS != 0
 }
 
+/// Where the newest version is.
+const DOWNLOADS: &str = "https://github.com/LKH819/RustMedia/releases/latest";
+
 /// Whether this copy can open a list of default apps. Not on a Mac: Finder's Get Info chooses.
 pub fn can_be_default() -> bool {
     false
@@ -241,7 +244,17 @@ pub fn update_step(_wanted: impl Fn() -> bool) -> Option<u8> {
     None
 }
 
-pub fn after_closing() {}
+pub fn after_closing(_wanted: bool) {}
+
+/// The button for it only opens a page, which every copy can.
+pub fn can_check_for_updates() -> bool {
+    true
+}
+
+/// Opens the page with the newest version in the browser. There is nothing to say about it: this program uses no network.
+pub fn check_for_updates(_say: impl Fn(super::UpdateNews) + Send + 'static) {
+    std::thread::spawn(|| std::process::Command::new("/usr/bin/open").arg(DOWNLOADS).status());
+}
 
 pub fn note_open_window() {}
 

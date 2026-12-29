@@ -1,7 +1,7 @@
 //! The window: events in, frames out. What is open, and what an action does to it, is [`Session`]'s.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
@@ -20,6 +20,7 @@ use crate::image::Picture;
 use crate::keys::{Caught, caught, main_and_system};
 use crate::media::MediaKind;
 use crate::overlay::Overlay;
+use crate::platform::UpdateNews;
 use crate::session::{Layer, SHOW_ANYWAY, Session, Shown};
 use crate::settings::{Category, Last, LastWindow, Notches, Place, Startup, Store, Switch, whole_notches};
 use crate::timings::{self, mark};
@@ -259,6 +260,8 @@ struct App {
     category: Category,
     /// The shortcut that gets the next key. Only while the panel is open.
     catching: Option<usize>,
+    /// What came of looking for a newer version, once that was asked for. Another thread writes it.
+    update_news: Arc<Mutex<Option<UpdateNews>>>,
     modifiers: ModifiersState,
     mouse: Mouse,
     /// The screen is kept on.
@@ -291,6 +294,7 @@ impl App {
             settings_open: false,
             category: Category::default(),
             catching: None,
+            update_news: Arc::default(),
             options,
             proxy,
             prepared: Some(prepared),
@@ -633,6 +637,7 @@ impl App {
         window.set_cursor_visible(!fullscreen || self.opacity > 0.0);
 
         let (name, video) = (session.name(), session.player_state());
+        let news = self.update_news.lock().unwrap_or_else(PoisonError::into_inner);
         let model = UiModel {
             name: &name,
             position: session.position(),
@@ -647,6 +652,8 @@ impl App {
                 error: self.settings.error(),
                 category: self.category,
                 catching: self.catching,
+                can_check: crate::platform::can_check_for_updates(),
+                update: news.as_ref(),
             }),
             can_be_default: crate::platform::can_be_default(),
             fullscreen,
@@ -699,9 +706,22 @@ impl App {
                 self.settings_open = true;
                 // (another window may have changed them)
                 self.settings.reload();
+                // (what was so when it was last open may not be so any more. A version that is ready still is)
+                let mut news = self.update_news.lock().unwrap_or_else(PoisonError::into_inner);
+                news.take_if(|news| matches!(news, UpdateNews::Newest | UpdateNews::Failed(_)));
                 window.request_redraw();
             }
             Action::ChooseDefaultApps => crate::platform::choose_default_apps(),
+            Action::CheckForUpdates => {
+                let busy = self.update_news.lock().unwrap_or_else(PoisonError::into_inner).as_ref().is_some_and(UpdateNews::is_busy);
+                if !busy {
+                    let (news, proxy) = (self.update_news.clone(), self.proxy.clone());
+                    crate::platform::check_for_updates(move |step| {
+                        *news.lock().unwrap_or_else(PoisonError::into_inner) = Some(step);
+                        let _ = proxy.send_event(Wake::Redraw);
+                    });
+                }
+            }
             Action::ShowCategory(category) => {
                 (self.category, self.catching) = (category, None);
                 window.request_redraw();
@@ -1137,9 +1157,7 @@ impl ApplicationHandler<Wake> for App {
         // (when macOS ends the program, for the Dock or at logging out, nothing after this is sure to run)
         #[cfg(target_os = "macos")]
         self.settings.finish();
-        if self.settings.get().auto_update == Switch::On {
-            crate::platform::after_closing();
-        }
+        crate::platform::after_closing(self.settings.get().auto_update == Switch::On);
         if let Some(player) = self.session.as_mut().and_then(Session::player) {
             self.pace.print(player);
         }

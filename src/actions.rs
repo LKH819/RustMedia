@@ -47,6 +47,7 @@ pub enum Action {
     ChangeSettings(Settings),
     /// Opens the system's own page for it: a program may not make itself the default.
     ChooseDefaultApps,
+    CheckForUpdates,
 }
 
 /// One press of a key, or one notch of the wheel, of 100.

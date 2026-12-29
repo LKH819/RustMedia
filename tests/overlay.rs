@@ -48,7 +48,7 @@ fn a_menu_opens_and_escape_closes_it() {
     assert!(volume[0] > 400 && !overlay.is_volume_at(volume[0] as f32, 550.0));
 
     // The list of subtitles is somewhere in the upper part of the settings.
-    let panel = Panel { settings: Settings::default(), error: None, category: Category::Playback, catching: None };
+    let panel = Panel { settings: Settings::default(), error: None, category: Category::Playback, catching: None, can_check: false, update: None };
     let shown = UiModel { settings: Some(panel), ..shown };
     draw(&mut overlay, &mut gpu, &shown);
     let opened = (80..200).step_by(10).any(|y| {

@@ -6,6 +6,7 @@ use egui::{Align2, Area, Color32, Context, FontId, Id, Order, Pos2, Rect, Respon
 
 use crate::actions::Action;
 use crate::keys::{Combo, On, SHORTCUTS};
+use crate::platform::UpdateNews;
 use crate::settings::{Category, Choice, Settings, Visitor};
 use crate::video::{PlayerState, Track};
 
@@ -27,6 +28,8 @@ const FADE: Duration = Duration::from_millis(200);
 const SHADE: Color32 = Color32::from_black_alpha(175);
 const TEXT: Color32 = Color32::from_gray(235);
 const DIM: Color32 = Color32::from_gray(170);
+/// Something did not work.
+const WRONG: Color32 = Color32::from_rgb(255, 140, 120);
 const ACCENT: Color32 = Color32::from_rgb(90, 170, 255);
 
 /// The settings panel, while it is open.
@@ -39,6 +42,10 @@ pub struct Panel<'a> {
     pub category: Category,
     /// The place in [`SHORTCUTS`] of the one that waits for its new key.
     pub catching: Option<usize>,
+    /// This copy can look for a newer version.
+    pub can_check: bool,
+    /// What came of it, once that was asked for.
+    pub update: Option<&'a UpdateNews>,
 }
 
 /// What there is to say about the open file.
@@ -309,7 +316,11 @@ fn settings_panel(ctx: &Context, screen: Rect, panel: &Panel, model: &UiModel, a
                 });
                 if let Some(error) = panel.error {
                     ui.add_space(6.0);
-                    ui.label(egui::RichText::new(format!("Not saved: {error}")).size(13.0).color(Color32::from_rgb(255, 140, 120)));
+                    ui.label(egui::RichText::new(format!("Not saved: {error}")).size(13.0).color(WRONG));
+                }
+                if panel.category == Category::General {
+                    ui.add_space(12.0);
+                    version(ui, panel, actions);
                 }
             });
         });
@@ -324,6 +335,27 @@ fn default_apps(ui: &mut Ui, actions: &mut Vec<Action>) {
     if ui.button(egui::RichText::new("Choose default apps").size(14.0)).clicked() {
         actions.push(Action::ChooseDefaultApps);
     }
+}
+
+/// Which version this is, the button that looks for a newer one, and what came of it.
+fn version(ui: &mut Ui, panel: &Panel, actions: &mut Vec<Action>) {
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(concat!("Version ", env!("CARGO_PKG_VERSION"))).size(14.0).color(TEXT));
+        let button = egui::Button::new(egui::RichText::new("Check for updates").size(14.0));
+        let busy = panel.update.is_some_and(UpdateNews::is_busy);
+        if panel.can_check && ui.add_enabled(!busy, button).clicked() {
+            actions.push(Action::CheckForUpdates);
+        }
+    });
+    let Some(news) = panel.update else { return };
+    let (text, color) = match news {
+        UpdateNews::Checking => ("Checking…".to_owned(), DIM),
+        UpdateNews::Newest => ("You have the newest version.".to_owned(), DIM),
+        UpdateNews::Downloading(version) => (format!("Downloading {version}…"), DIM),
+        UpdateNews::Ready(version) => (format!("{version} is ready. It installs after you close RustMedia."), DIM),
+        UpdateNews::Failed(why) => (why.clone(), WRONG),
+    };
+    ui.label(egui::RichText::new(text).size(13.0).color(color));
 }
 
 /// What stands beside the name: 6000 x 4000, 38%, 12 / 340.
@@ -614,7 +646,7 @@ mod tests {
 
     /// The settings' panel, with this tab open.
     fn panel<'a>(category: Category, settings: Settings) -> Option<Panel<'a>> {
-        Some(Panel { settings, error: None, category, catching: None })
+        Some(Panel { settings, error: None, category, catching: None, can_check: false, update: None })
     }
 
     /// Draws twice, as egui needs to know its layout, and returns the names a screen reader gets, with the actions.
@@ -870,6 +902,50 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_version_is_shown_and_a_newer_one_looked_for() {
+        fn shows(category: Category, can_check: bool, update: Option<&UpdateNews>, clicked: Option<&str>) -> (Vec<String>, Vec<Action>) {
+            let ctx = Context::default();
+            let panel = panel(category, Settings::default()).map(|panel| Panel { can_check, update, ..panel });
+            let shown = UiModel { settings: panel, ..model(None) };
+            run(&ctx, &shown, Vec::new());
+            let (names, _) = run(&ctx, &shown, Vec::new());
+            let events = clicked.map_or_else(Vec::new, |name| click(&names, name));
+            let actions = run(&ctx, &shown, events).1;
+            (names.into_iter().map(|(name, _)| name).collect(), actions)
+        }
+        let version = format!("Version {}", env!("CARGO_PKG_VERSION"));
+        let button = "Check for updates".to_owned();
+        let (names, actions) = shows(Category::General, true, None, Some(&button));
+        assert!(names.contains(&version), "{names:?}");
+        assert_eq!(actions, [Action::CheckForUpdates]);
+        let names = shows(Category::General, false, None, None).0;
+        assert!(names.contains(&version) && !names.contains(&button), "{names:?}");
+        let names = shows(Category::Mouse, true, None, None).0;
+        assert!(!names.contains(&version) && !names.contains(&button), "{names:?}");
+        for (news, text, again) in [
+            (UpdateNews::Checking, "Checking…", false),
+            (UpdateNews::Newest, "You have the newest version.", true),
+            (UpdateNews::Downloading("0.5.0".into()), "Downloading 0.5.0…", false),
+            (UpdateNews::Ready("0.5.0".into()), "0.5.0 is ready. It installs after you close RustMedia.", true),
+            (UpdateNews::Failed("Could not check: no network".into()), "Could not check: no network", true),
+        ] {
+            let (names, actions) = shows(Category::General, true, Some(&news), Some(&button));
+            assert!(names.iter().any(|name| name == text), "no {text}: {names:?}");
+            assert_eq!(actions.len(), usize::from(again), "{news:?}");
+        }
+        // After it failed, the button works once more, though the mouse has not moved.
+        let ctx = Context::default();
+        let failed = UpdateNews::Failed("Could not check: no network".into());
+        let open = |update| UiModel { settings: panel(Category::General, Settings::default()).map(|panel| Panel { can_check: true, update, ..panel }), ..model(None) };
+        run(&ctx, &open(None), Vec::new());
+        let (names, _) = run(&ctx, &open(None), Vec::new());
+        let press = || click(&names, &button).split_off(1);
+        assert_eq!(run(&ctx, &open(None), click(&names, &button)).1, [Action::CheckForUpdates]);
+        assert_eq!(run(&ctx, &open(Some(&UpdateNews::Checking)), press()).1, []);
+        assert_eq!(run(&ctx, &open(Some(&failed)), press()).1, [Action::CheckForUpdates]);
     }
 
     #[test]

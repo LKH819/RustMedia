@@ -90,8 +90,9 @@ Only you can choose that, on Windows' own page.
   this copy to Windows' list of apps first. After moving the folder, press it once more, and what you chose works again.
 - **Updating:** RustMedia updates itself, installed or portable. After you close it, and at most once a day, it looks here for a
   newer version, downloads it, and puts it in place once no window has been open for half a minute. Your settings and defaults
-  stay. To do it yourself, turn off **Auto-update** in the settings, and run a newer installer, or extract a newer zip over the
-  old folder. Version 0.1.0 cannot update itself yet, so the step from there is yours.
+  stay. **Check for updates** in the settings, under **General**, looks and downloads at once, and says what it found. To do it all
+  yourself, turn off **Auto-update** there, and run a newer installer, or extract a newer zip over the old folder. Version 0.1.0
+  cannot update itself yet, so the step from there is yours.
 - **Another folder:** it goes into `%LOCALAPPDATA%\RustMediaPlayer`, or elsewhere with
   `RustMediaPlayer-win-Setup.exe --installto <folder>`.
 - **Uninstall** it like any app, from Windows' Settings › Apps. That removes its file types, your settings and everything else it
@@ -111,7 +112,8 @@ The same program, with a Mac's habits:
 - HEIC, AVIF, camera RAW and everything else that Preview opens are read by macOS.
 - To make it the default, select a file in Finder, press <kbd>Cmd</kbd> + <kbd>I</kbd>, choose RustMedia under **Open with**, and
   press **Change All**.
-- It does not update itself, and never uses the network. For a newer version, download it again and replace the one in Applications.
+- It does not update itself, and never uses the network. **Check for updates** in the settings opens the download page in your
+  browser: download a newer version there, and replace the one in Applications.
 - It keeps your settings in `~/Library/Application Support/RustMedia` and mpv's graphics code in `~/Library/Caches/RustMedia`.
 
 ## Keys and mouse
@@ -158,7 +160,8 @@ Dragging moves a zoomed picture, and otherwise the window. Scrolling on the volu
 - **Jump:** 5 seconds at first, 3 to 60. The two buttons beside play, the keys and the mouse all use it.
 - **Loop videos:** off at first, so they stop at their end.
 - **Startup size:** as large as the file (at first), the same as last time, maximized, or fullscreen.
-- **Auto-update:** on at first. Off means that RustMedia never uses the network.
+- **Auto-update:** on at first. Off means that RustMedia uses the network only when you press **Check for updates**.
+- **Check for updates**, beside the version: looks for a newer one now, downloads it, and installs it after you close RustMedia.
 - **Reset to defaults** resets the open tab only.
 
 A window opens where the last one was closed, on the same screen. It opens in the middle until you have moved one, and when that
@@ -198,7 +201,7 @@ On a MacBook Pro with M1 Max, macOS 27, with [`scripts/bench.sh`](scripts/bench.
 
 RustMedia never changes your files, and reports nothing to anyone. It uses the network only to update itself: at most once a day it
 asks GitHub for the newest version. GitHub sees your IP address then, as with any download, and nothing else about you or your
-computer. With **Auto-update** off, RustMedia uses no network at all.
+computer. With **Auto-update** off, it asks only when you press **Check for updates**, and otherwise uses no network at all.
 
 It writes these things, and all can be deleted at any time:
 

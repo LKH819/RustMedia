@@ -11,7 +11,7 @@ use egui::{Context, Event, FontData, FontFamily, Modifiers, PointerButton, Pos2,
 
 use crate::actions::Action;
 use crate::gpu::{ClipRect, Filter, Gpu, GpuError, TextureId, Vertex};
-use crate::platform;
+use crate::platform::{self, UpdateNews};
 use crate::ui::{self, UiModel};
 
 /// Characters from here on (Chinese, Japanese, Korean and their neighbours) are not in egui's fonts.
@@ -170,7 +170,9 @@ impl Overlay {
             self.ctx.add_font(FontInsert::new(&name, FontData::from_owned(bytes), families.into()));
         }
         let tracks = model.video.into_iter().flat_map(|video| video.audio.iter().chain(&video.subtitles));
-        let texts = tracks.map(|track| track.title.as_str()).chain([model.name]);
+        // (Windows says in its own language why something did not work)
+        let update = model.settings.and_then(|panel| panel.update).and_then(|news| if let UpdateNews::Failed(why) = news { Some(why.as_str()) } else { None });
+        let texts = tracks.map(|track| track.title.as_str()).chain([model.name]).chain(update);
         // (a Japanese name has Chinese characters too, and a font for its syllables draws both as they should be)
         for character in texts.flat_map(str::chars).filter(|character| *character >= FAR_EAST) {
             let Some(path) = platform::font_for(character).filter(|path| !self.asked.contains(path)) else { continue };
