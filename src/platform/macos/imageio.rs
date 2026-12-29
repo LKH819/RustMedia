@@ -6,11 +6,15 @@ use std::path::Path;
 use std::ptr;
 
 use image::metadata::Orientation;
+use objc2::rc::autoreleasepool;
 
 use crate::image::Picture;
 use crate::image::decode::{self, Fixes};
 
 type Ref = *const c_void;
+
+// What the rest of the program calls has a pool around it: macOS' decoders leave objects behind for one, and the threads that
+// call them have none and never end.
 
 #[repr(C)]
 struct Rect {
@@ -204,31 +208,37 @@ fn unmultiply(pixels: &mut [u8]) {
 /// Reads an image with macOS' own decoders: HEIC, AVIF, camera files, and everything else macOS knows. `fit` as in
 /// [`crate::image::decode()`].
 pub fn decode_with_system(path: &Path, fit: Option<(u32, u32)>) -> Result<Picture, String> {
-    let image = SystemImage::open(path).ok_or(NOT_AN_IMAGE)?;
-    decode::check_size(image.size)?;
-    let (width, height) = decode::target_size(image.size, image.orientation, fit);
-    let pixels = image.pixels((width, height)).ok_or(NOT_AN_IMAGE)?;
-    let pixels = image::RgbaImage::from_raw(width, height, pixels).ok_or("The image has an unexpected size")?;
-    // (the colours are in sRGB by now)
-    let fixes = Fixes { orientation: image.orientation, profile: None };
-    Ok(decode::finish(pixels.into(), image.size, &fixes, fit))
+    autoreleasepool(|_| {
+        let image = SystemImage::open(path).ok_or(NOT_AN_IMAGE)?;
+        decode::check_size(image.size)?;
+        let (width, height) = decode::target_size(image.size, image.orientation, fit);
+        let pixels = image.pixels((width, height)).ok_or(NOT_AN_IMAGE)?;
+        let pixels = image::RgbaImage::from_raw(width, height, pixels).ok_or("The image has an unexpected size")?;
+        // (the colours are in sRGB by now)
+        let fixes = Fixes { orientation: image.orientation, profile: None };
+        Ok(decode::finish(pixels.into(), image.size, &fixes, fit))
+    })
 }
 
 /// Whether macOS reads this file as an ordinary TIFF.
 pub fn opens_as_tiff(path: &Path) -> bool {
     const UTF8: u32 = 0x0800_0100;
-    let Some(source) = source(path) else { return false };
-    let mut name = [0u8; 64];
-    // SAFETY: the source is alive and keeps its type's name, and the text is written into a live local of the size that is said.
-    let read = unsafe {
-        let kind = CGImageSourceGetType(source.0);
-        !kind.is_null() && CFStringGetCString(kind, name.as_mut_ptr().cast(), name.len() as isize, UTF8) != 0
-    };
-    read && name.starts_with(b"public.tiff\0")
+    autoreleasepool(|_| {
+        let Some(source) = source(path) else { return false };
+        let mut name = [0u8; 64];
+        // SAFETY: the source is alive and keeps its type's name, and the text is written into a live local of the size that is said.
+        let read = unsafe {
+            let kind = CGImageSourceGetType(source.0);
+            !kind.is_null() && CFStringGetCString(kind, name.as_mut_ptr().cast(), name.len() as isize, UTF8) != 0
+        };
+        read && name.starts_with(b"public.tiff\0")
+    })
 }
 
 /// The upright size, from the start of the file.
 pub fn dimensions_with_system(path: &Path) -> Option<(u32, u32)> {
-    let image = SystemImage::open(path)?;
-    Some(decode::turned(image.size, image.orientation))
+    autoreleasepool(|_| {
+        let image = SystemImage::open(path)?;
+        Some(decode::turned(image.size, image.orientation))
+    })
 }

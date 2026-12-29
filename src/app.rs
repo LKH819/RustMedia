@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
-use winit::dpi::{PhysicalPosition, PhysicalSize};
+use winit::dpi::{LogicalPosition, PhysicalPosition, PhysicalSize, Position};
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState};
@@ -21,7 +21,7 @@ use crate::keys::{Caught, caught, main_and_system};
 use crate::media::MediaKind;
 use crate::overlay::Overlay;
 use crate::session::{Layer, SHOW_ANYWAY, Session, Shown};
-use crate::settings::{Category, Last, LastWindow, Notches, Place, Startup, Store, Switch};
+use crate::settings::{Category, Last, LastWindow, Notches, Place, Startup, Store, Switch, whole_notches};
 use crate::timings::{self, mark};
 use crate::ui::{AutoHide, Panel, TITLE_HEIGHT, UiModel};
 use crate::video::Player;
@@ -212,14 +212,26 @@ fn apart(a: PhysicalPosition<f64>, b: PhysicalPosition<f64>, points: f64, scale:
     (a.x - b.x).hypot(a.y - b.y) > points * scale
 }
 
-/// The whole screen.
-fn screen_area(monitor: &MonitorHandle) -> Area {
-    Area { corner: monitor.position().into(), size: monitor.size().into() }
+/// The pixels in one unit of the desktop. Windows lays its screens out in pixels. A Mac does it in points: counted in pixels, a
+/// Retina screen would lie over the ones beside it.
+fn desktop_unit(scale: f64) -> f64 {
+    if cfg!(target_os = "macos") { scale } else { 1.0 }
 }
 
-/// Where the window is.
+/// A place on the desktop, for winit.
+fn on_desktop(at: (i32, i32)) -> Position {
+    if cfg!(target_os = "macos") { LogicalPosition::<i32>::from(at).into() } else { PhysicalPosition::<i32>::from(at).into() }
+}
+
+/// The whole screen, in the desktop's units.
+fn screen_area(monitor: &MonitorHandle) -> Area {
+    Area { corner: monitor.position().into(), size: monitor.size().into() }.in_units(desktop_unit(monitor.scale_factor()))
+}
+
+/// Where the window is, in the desktop's units.
 fn window_area(window: &Window) -> Option<Area> {
-    Some(Area { corner: window.outer_position().ok()?.into(), size: window.inner_size().into() })
+    let area = Area { corner: window.outer_position().ok()?.into(), size: window.inner_size().into() };
+    Some(area.in_units(desktop_unit(window.scale_factor())))
 }
 
 struct App {
@@ -357,8 +369,9 @@ impl App {
             .with_decorations(false)
             .with_visible(false)
             .with_inner_size(PhysicalSize::new(PLAIN_SIZE.0, PLAIN_SIZE.1));
-        if let Some(monitor) = last_screen {
-            attributes = attributes.with_position(monitor.position());
+        let corner = last_screen.map(|monitor| on_desktop(screen_area(&monitor).corner));
+        if let Some(corner) = corner {
+            attributes = attributes.with_position(corner);
         }
         #[cfg(windows)]
         {
@@ -378,6 +391,11 @@ impl App {
             attributes = attributes.with_borderless_game(true);
         }
         let window = event_loop.create_window(attributes).map_err(|e| e.to_string())?;
+        // (macOS makes every window on the main screen, whatever its position says)
+        #[cfg(target_os = "macos")]
+        if let Some(corner) = corner {
+            window.set_outer_position(corner);
+        }
         mark("window");
         let prepared = self.prepared.take().unwrap_or_else(gpu::prepare);
         self.canvas = Some(Canvas::new(prepared, &window).map_err(|e| e.to_string())?);
@@ -403,15 +421,17 @@ impl App {
         // (someone who waited for a slow file may have put the window where they want it by now)
         let untouched = window.fullscreen().is_none() && !window.is_maximized() && (!self.visible || self.placed == window_area(window));
         if let Some(monitor) = window.current_monitor().filter(|_| untouched) {
-            let (screen, scale) = (screen_area(&monitor), window.scale_factor());
+            let (screen, pixels, scale) = (screen_area(&monitor), monitor.size().into(), window.scale_factor());
             let size = match last {
-                Some(last) => remembered_window_size(last.size, screen.size, scale),
-                None => initial_window_size(media.unwrap_or(PLAIN_SIZE), screen.size, scale),
+                Some(last) => remembered_window_size(last.size, pixels, scale),
+                None => initial_window_size(media.unwrap_or(PLAIN_SIZE), pixels, scale),
             };
             let _ = window.request_inner_size(PhysicalSize::<u32>::from(size));
             let middle = self.settings.last().place.map(|Place(x, y)| (x, y)).filter(|at| screen.contains(*at));
-            let corner = crate::platform::free_area(&monitor).unwrap_or(screen).place(size, middle.unwrap_or(screen.middle()));
-            window.set_outer_position(PhysicalPosition::<i32>::from(corner));
+            let unit = desktop_unit(scale);
+            let free = crate::platform::free_area(&monitor).map_or(screen, |free| free.in_units(unit));
+            let taken = Area { corner: (0, 0), size }.in_units(unit).size;
+            window.set_outer_position(on_desktop(free.place(taken, middle.unwrap_or(screen.middle()))));
             self.placed = window_area(window);
         }
         let points = window.inner_size().to_logical(window.scale_factor());
@@ -868,6 +888,7 @@ impl App {
     fn wheel(&mut self, event_loop: &ActiveEventLoop, delta: MouseScrollDelta) {
         let (Some(window), Some(session)) = (&self.window, &self.session) else { return };
         let steps = match delta {
+            MouseScrollDelta::LineDelta(_, lines) if cfg!(target_os = "macos") => whole_notches(lines),
             MouseScrollDelta::LineDelta(_, lines) => lines,
             // (a touchpad: this many points are about one notch)
             MouseScrollDelta::PixelDelta(by) => (by.y / (50.0 * window.scale_factor())) as f32,
@@ -1083,7 +1104,14 @@ impl ApplicationHandler<Wake> for App {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
-        self.note_window();
+        #[cfg(target_os = "macos")]
+        let leaving = self.window.as_ref().is_some_and(crate::platform::finish_leaving_fullscreen);
+        #[cfg(not(target_os = "macos"))]
+        let leaving = false;
+        // (it is still as large as the screen then)
+        if !leaving {
+            self.note_window();
+        }
         let session = self.session.as_ref();
         let awake = session.is_some_and(Session::keeps_awake);
         if awake != self.awake {
@@ -1106,6 +1134,9 @@ impl ApplicationHandler<Wake> for App {
             window.set_visible(false);
         }
         crate::platform::end_process_after(LAST_MOMENT);
+        // (when macOS ends the program, for the Dock or at logging out, nothing after this is sure to run)
+        #[cfg(target_os = "macos")]
+        self.settings.finish();
         if self.settings.get().auto_update == Switch::On {
             crate::platform::after_closing();
         }

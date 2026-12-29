@@ -52,7 +52,7 @@ pub fn remembered_window_size(points: (u32, u32), screen: (u32, u32), scale: f64
     (side(points.0, SMALLEST_WINDOW.0, screen.0), side(points.1, SMALLEST_WINDOW.1, screen.1))
 }
 
-/// A part of the desktop, in its pixels: a screen, or what the taskbar leaves of it.
+/// A part of the desktop: a screen, or what the taskbar leaves of it. In pixels, or in what [`Area::in_units`] made of them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Area {
     pub corner: (i32, i32),
@@ -60,6 +60,12 @@ pub struct Area {
 }
 
 impl Area {
+    /// The same area counted in units of so many pixels.
+    pub fn in_units(self, pixels: f64) -> Area {
+        let (at, side) = (|at: i32| (f64::from(at) / pixels).round() as i32, |side: u32| (f64::from(side) / pixels).round() as u32);
+        Area { corner: (at(self.corner.0), at(self.corner.1)), size: (side(self.size.0), side(self.size.1)) }
+    }
+
     pub fn middle(&self) -> (i32, i32) {
         (self.corner.0 + (self.size.0 / 2) as i32, self.corner.1 + (self.size.1 / 2) as i32)
     }
@@ -322,6 +328,17 @@ mod tests {
         assert_eq!(remembered_window_size((960, 600), (3840, 2160), 1.5), (1440, 900));
         assert_eq!(remembered_window_size((3000, 2000), (1920, 1080), 1.0), (1920, 1080));
         assert_eq!(remembered_window_size((10, 10), (1920, 1080), 1.0), (480, 320));
+    }
+
+    #[test]
+    fn screens_of_different_scaling_do_not_overlap_in_points() {
+        // What winit says about a Retina screen, and about an ordinary one right of it.
+        let (retina, beside) = (Area { corner: (0, 0), size: (3024, 1964) }, Area { corner: (1512, 0), size: (1920, 1080) });
+        let window = Area { corner: (2172, 340), size: (600, 400) };
+        assert!(retina.contains(window.middle()) && beside.contains(window.middle()));
+        let (retina, beside, window) = (retina.in_units(2.0), beside.in_units(1.0), window.in_units(1.0));
+        assert!(!retina.contains(window.middle()) && beside.contains(window.middle()));
+        assert_eq!((retina.size, Area { corner: (-1921, 7), size: (3, 5) }.in_units(1.0)), ((1512, 982), Area { corner: (-1921, 7), size: (3, 5) }));
     }
 
     #[test]

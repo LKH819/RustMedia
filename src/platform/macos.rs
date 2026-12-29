@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use objc2_app_kit::{NSScreen, NSView};
+use objc2::rc::Retained;
+use objc2_app_kit::{NSScreen, NSView, NSWindow, NSWindowStyleMask};
 use objc2_foundation::NSRect;
 
 use crate::view::Area;
@@ -106,16 +107,32 @@ pub fn settings_file() -> Option<PathBuf> {
     Some(library_folder()?.join("Application Support").join("RustMedia").join("settings.toml"))
 }
 
-/// Keeps a window off the screen, whatever else is done to it, or lets it show again.
-pub fn cloak(window: &winit::window::Window, on: bool) {
+/// AppKit's own window.
+fn ns_window(window: &winit::window::Window) -> Option<Retained<NSWindow>> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    let Ok(RawWindowHandle::AppKit(handle)) = window.window_handle().map(|handle| handle.as_raw()) else { return };
+    let Ok(RawWindowHandle::AppKit(handle)) = window.window_handle().map(|handle| handle.as_raw()) else { return None };
     // SAFETY: the view lives as long as the window, and winit gives handles to the main thread only.
     let view: &NSView = unsafe { handle.ns_view.cast().as_ref() };
-    if let Some(window) = view.window() {
+    view.window()
+}
+
+/// Keeps a window off the screen, whatever else is done to it, or lets it show again.
+pub fn cloak(window: &winit::window::Window, on: bool) {
+    if let Some(window) = ns_window(window) {
         // SAFETY: a plain call on a live object.
         unsafe { window.setAlphaValue(if on { 0.0 } else { 1.0 }) };
     }
+}
+
+/// Leaves fullscreen when macOS has not, though winit was told to and believes it: macOS ignores that while the window is only
+/// just entering. Returns whether the window was still fullscreen.
+pub fn finish_leaving_fullscreen(window: &winit::window::Window) -> bool {
+    if window.fullscreen().is_some() {
+        return false;
+    }
+    let Some(window) = ns_window(window).filter(|window| window.styleMask().contains(NSWindowStyleMask::FullScreen)) else { return false };
+    window.toggleFullScreen(None);
+    true
 }
 
 /// What the menu bar and the Dock leave of a screen. `None` if macOS does not say.

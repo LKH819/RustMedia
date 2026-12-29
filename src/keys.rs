@@ -99,7 +99,8 @@ impl Combo {
                 Some(Combo { code: Code::Typed(small), ..combo })
             }
             // Where a keyboard needs Shift to type a character, Shift says nothing more. Many type [ and ] with AltGr, which
-            // arrives as Ctrl and Alt together.
+            // arrives as Ctrl and Alt together, or on a Mac with Option, which is Alt.
+            Code::Typed(_) if cfg!(target_os = "macos") => Some(Combo { alt: false, shift: false, ..combo }),
             Code::Typed(_) => Some(Combo { ctrl: ctrl && !alt, alt: alt && !ctrl, shift: false, code }),
             // (these two are the system's: they close the window, and open its menu)
             Code::Named(NamedKey::F4 | NamedKey::Space) if alt => None,
@@ -381,8 +382,11 @@ mod tests {
         check(typed("f"), ALT, None, None);
         check(typed("m"), SYSTEM, None, None);
         check(typed(","), SYSTEM, None, None);
-        // AltGr + 8 is how a German keyboard types [, and a French one needs Shift for digits.
-        check(typed("["), CTRL | ALT, None, Some(Action::Slower));
+        // AltGr + 8 is how a German keyboard types [, or on a Mac Option + 5, and a French one needs Shift for digits.
+        let alt_gr = if cfg!(target_os = "macos") { ALT } else { CTRL | ALT };
+        check(typed("["), alt_gr, None, Some(Action::Slower));
+        check(typed("]"), alt_gr, None, Some(Action::Faster));
+        check(typed("["), CTRL, None, None);
         check(typed("0"), SHIFT, Some(Action::Fit), None);
         // Caps Lock makes a large letter without Shift.
         check(typed("R"), NO, Some(Action::Rotate(1)), Some(Action::Rotate(1)));
@@ -433,6 +437,7 @@ mod tests {
 
     #[test]
     fn the_file_and_the_panel_write_keys_as_people_do() {
+        const MAC: bool = cfg!(target_os = "macos");
         let pressed = |key: &Key, held| Combo::of(key, held).unwrap();
         for (key, held, file, panel) in [
             (typed("R"), SHIFT, "Shift+R", "Shift + R"),
@@ -442,7 +447,9 @@ mod tests {
             (typed("="), NO, "=", "="),
             (typed("#"), NO, "Hash", "#"),
             (typed("\""), SHIFT, "Quote", "\""),
-            (typed("'"), ALT, "Alt+Apostrophe", "Alt + '"),
+            // (with Option a Mac types another character, so there it says nothing more)
+            (typed("'"), ALT, if MAC { "Apostrophe" } else { "Alt+Apostrophe" }, if MAC { "'" } else { "Alt + '" }),
+            (typed("f"), ALT, "Alt+F", "Alt + F"),
             (typed("é"), NO, "É", "É"),
             (typed("ß"), NO, "ß", "ß"),
             (Key::Named(NamedKey::ArrowLeft), CTRL | ALT | SHIFT, "Ctrl+Alt+Shift+Left", "Ctrl + Alt + Shift + Left"),
