@@ -1,17 +1,18 @@
-<img alt="RustMedia: a small, fast viewer for images and videos on Windows and Mac. Written in Rust. Drawn as a RustMedia window playing a video of a sunset over mountains" src="assets/readme/cover.png" width="100%">
+<img alt="RustMedia: a small and lightning fast media player for Windows and Mac. Written in Rust. Drawn as a RustMedia window playing a video of a sunset over mountains" src="assets/readme/cover.png" width="100%">
 
 <p align="center">
-  <b>Open a photo or a video, and see nothing else.</b><br>
-  One borderless window for both, with the rest of the folder an arrow key away.<br>
-  Written in Rust, for Windows and Mac.
+  <b>A small and lightning fast media player.</b><br>
+  Open a photo or a video, and see nothing else. The rest of the folder is an arrow key away.<br>
+  One borderless window for both, written in Rust, for Windows and Mac.
 </p>
 
 <table align="center">
   <tr>
-    <td align="center" valign="top" width="25%"><h3>0.2 s</h3>to open a 24-megapixel photo<br><sub>with the program not running</sub></td>
-    <td align="center" valign="top" width="25%"><h3>8 ms</h3>to the next photo in the folder<br><sub>it was read ahead</sub></td>
-    <td align="center" valign="top" width="25%"><h3>37 ms</h3>to the next video<br><sub>1080p, 60 frames a second</sub></td>
-    <td align="center" valign="top" width="25%"><h3>0 %</h3>processor use<br><sub>while a photo is shown</sub></td>
+    <td align="center" valign="top" width="20%"><h3>12 MB</h3>for the program itself<br><sub>on Windows, plus mpv for videos</sub></td>
+    <td align="center" valign="top" width="20%"><h3>0.2 s</h3>to open a 24-megapixel photo<br><sub>with the program not running</sub></td>
+    <td align="center" valign="top" width="20%"><h3>8 ms</h3>to the next photo in the folder<br><sub>it was read ahead</sub></td>
+    <td align="center" valign="top" width="20%"><h3>37 ms</h3>to the next video<br><sub>1080p, 60 frames a second</sub></td>
+    <td align="center" valign="top" width="20%"><h3>0 %</h3>processor use<br><sub>while a photo is shown</sub></td>
   </tr>
 </table>
 
@@ -24,9 +25,14 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/LKH819/RustMedia/releases/latest/download/RustMediaPlayer-win-Setup.exe"><img alt="Download for Windows" src="https://img.shields.io/badge/Download_for_Windows-D9602B?style=for-the-badge"></a>
-  <a href="https://github.com/LKH819/RustMedia/releases/latest/download/RustMedia-mac.dmg"><img alt="Download for Mac" src="https://img.shields.io/badge/Download_for_Mac-D9602B?style=for-the-badge"></a>
-  <a href="https://github.com/LKH819/RustMedia/releases/latest/download/RustMediaPlayer-win-Portable.zip"><img alt="Portable zip" src="https://img.shields.io/badge/Portable_zip-232326?style=for-the-badge"></a>
+  <a href="https://github.com/LKH819/RustMedia/releases/latest/download/RustMediaPlayer-win-Setup.exe"><img alt="Download for Windows" src="assets/readme/button-windows.svg" height="44"></a>
+  <a href="https://github.com/LKH819/RustMedia/releases/latest/download/RustMedia-mac.dmg"><img alt="Download for Mac" src="assets/readme/button-mac.svg" height="44"></a>
+  <a href="https://github.com/LKH819/RustMedia/releases/latest/download/RustMediaPlayer-win-Portable.zip"><img alt="Portable zip" src="assets/readme/button-portable.svg" height="44"></a>
+</p>
+
+<p align="center">
+  <a href="https://discord.gg/FhTHC6fVqA"><img alt="Join the Discord" src="assets/readme/button-discord.svg" height="44"></a>
+  <a href="https://buymeacoffee.com/lkhgames"><img alt="Buy me a coffee" src="assets/readme/button-coffee.svg" height="44"></a>
 </p>
 
 <table>
@@ -169,7 +175,7 @@ screen is no longer connected. The volume, and whether the sound is off, are rem
 
 </details>
 
-## How fast
+## How fast, and how small
 
 | | Measured | Goal |
 |---|--:|--:|
@@ -180,6 +186,9 @@ screen is no longer connected. The volume, and whether the sound is off, are rem
 | The next video | **37 ms** | under 200 ms |
 | Video, program not running | **341 ms** | |
 | Processor use while a photo is shown | **0** | 0 |
+
+The program is 12 MB on Windows. With mpv, which plays the videos, the download is 52 MB as a zip and 59 MB as an installer. On a Mac
+it is 21 MB in all.
 
 <details>
 <summary><b>How it was measured</b></summary>
